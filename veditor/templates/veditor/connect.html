@@ -87,6 +87,16 @@
                             <span class="help-block text-danger">{{ error }}</span>
                         {% endfor %}
                     </div>
+                    <div class="form-group {% if form.speaker_email_mode.errors %}has-error{% endif %}">
+                        <label for="{{ form.speaker_email_mode.id_for_label }}">{{ form.speaker_email_mode.label }}</label>
+                        {{ form.speaker_email_mode }}
+                        {% if form.speaker_email_mode.help_text %}
+                            <span class="help-block">{{ form.speaker_email_mode.help_text }}</span>
+                        {% endif %}
+                        {% for error in form.speaker_email_mode.errors %}
+                            <span class="help-block text-danger">{{ error }}</span>
+                        {% endfor %}
+                    </div>
                     <button type="submit" class="btn btn-primary" id="btn-save-settings">
                         <i class="fa fa-check"></i> {% trans "Connect VEditor" %}
                     </button>
@@ -186,6 +196,16 @@
                                     <span class="help-block text-danger">{{ error }}</span>
                                 {% endfor %}
                             </div>
+                            <div class="form-group {% if form.speaker_email_mode.errors %}has-error{% endif %}">
+                                <label for="{{ form.speaker_email_mode.id_for_label }}">{{ form.speaker_email_mode.label }}</label>
+                                {{ form.speaker_email_mode }}
+                                {% if form.speaker_email_mode.help_text %}
+                                    <span class="help-block">{{ form.speaker_email_mode.help_text }}</span>
+                                {% endif %}
+                                {% for error in form.speaker_email_mode.errors %}
+                                    <span class="help-block text-danger">{{ error }}</span>
+                                {% endfor %}
+                            </div>
                             <button type="submit" class="btn btn-primary" id="btn-save-settings">
                                 <i class="fa fa-save"></i> {% trans "Update Settings" %}
                             </button>
@@ -238,6 +258,15 @@
                         <span class="label label-info veditor-label-webhook" title="{% trans 'Speaker review magic link expiration window' %}">
                             <i class="fa fa-clock-o"></i> {% blocktrans with days=speaker_review_window_days %}{{ days }}d Review Window{% endblocktrans %}
                         </span>
+                        {% if speaker_email_mode == "automatic" %}
+                            <span class="label label-info veditor-label-webhook" title="{% trans 'Speaker review emails are sent automatically when clips are ready' %}">
+                                <i class="fa fa-paper-plane"></i> {% trans "Automatic Emails" %}
+                            </span>
+                        {% else %}
+                            <span class="label label-default veditor-label-webhook" title="{% trans 'Speaker review emails are sent manually by organizers' %}">
+                                <i class="fa fa-envelope-o"></i> {% trans "Manual Emails" %}
+                            </span>
+                        {% endif %}
                         {% if event_start_date %}
                             <span class="label label-info veditor-label-webhook" title="{% trans 'Event schedule duration' %}">
                                 <i class="fa fa-calendar"></i>
@@ -425,6 +454,15 @@
         <!-- Scheduled Talks Table (Full Width 12-Columns) -->
         <div class="panel panel-default veditor-panel">
             <div class="panel-heading">
+                <div class="pull-right">
+                    <form method="post" action="" id="bulk-speaker-email-form" class="veditor-table-action-form">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="bulk_send_speaker_links">
+                        <button type="submit" class="btn btn-primary btn-xs" id="btn-bulk-send-speaker-links" title="{% trans 'Send speaker review links for all selected sessions' %}">
+                            <i class="fa fa-paper-plane"></i> {% trans "Send Review Links to Selected" %}
+                        </button>
+                    </form>
+                </div>
                 <h3 class="panel-title">
                     <i class="fa fa-list"></i> {% trans "Scheduled Sessions" %} ({{ talks_count }})
                 </h3>
@@ -433,6 +471,9 @@
                 <table class="table table-striped table-hover veditor-table">
                     <thead>
                         <tr>
+                            <th style="width: 32px;">
+                                <input type="checkbox" id="veditor-select-all-talks" aria-label="{% trans 'Select all sessions' %}" onclick="var checked=this.checked; document.querySelectorAll('.veditor-talk-checkbox').forEach(function(cb){ cb.checked = checked; });">
+                            </th>
                             <th class="veditor-col-code">{% trans "Code" %}</th>
                             <th class="veditor-col-title">{% trans "Session Title" %}</th>
                             <th class="veditor-col-room">{% trans "Room" %}</th>
@@ -443,6 +484,11 @@
                     <tbody>
                         {% for slot in talks %}
                         <tr>
+                            <td>
+                                {% if slot.submission.speakers.exists %}
+                                    <input type="checkbox" class="veditor-talk-checkbox" form="bulk-speaker-email-form" name="selected_talks" value="{{ slot.submission.code|default:slot.id }}" aria-label="{% trans 'Select session' %} {{ slot.submission.code|default:slot.id }}">
+                                {% endif %}
+                            </td>
                             <td>
                                 <span class="veditor-session-code">{{ slot.submission.code|default:slot.id }}</span>
                             </td>
@@ -459,19 +505,36 @@
                             </td>
                             <td>
                                 <div class="veditor-status-cell">
-                                    {% if slot.submission_id in recorded_submission_ids or slot.submission.recording_url %}
-                                        <span class="label label-success">
-                                             <i class="fa fa-check"></i> {% trans "Published" %}
-                                        </span>
-                                    {% elif slot.submission.do_not_record %}
-                                        <span class="label label-default">
-                                            {% trans "Do Not Record" %}
-                                        </span>
-                                    {% else %}
-                                        <span class="label label-default">
-                                            <i class="fa fa-clock-o"></i> {% trans "Waiting for Recording" %}
-                                        </span>
-                                    {% endif %}
+                                    <div>
+                                        {% if slot.submission_id in recorded_submission_ids or slot.submission.recording_url %}
+                                            <span class="label label-success">
+                                                 <i class="fa fa-check"></i> {% trans "Published" %}
+                                            </span>
+                                        {% elif slot.submission.do_not_record %}
+                                            <span class="label label-default">
+                                                {% trans "Do Not Record" %}
+                                            </span>
+                                        {% elif slot.veditor_clip_ready %}
+                                            <span class="label label-info">
+                                                <i class="fa fa-check-circle-o"></i> {% trans "Ready for Review" %}
+                                            </span>
+                                        {% else %}
+                                            <span class="label label-default">
+                                                <i class="fa fa-clock-o"></i> {% trans "Waiting for Recording" %}
+                                            </span>
+                                        {% endif %}
+
+                                        {% if slot.veditor_email_sent %}
+                                            <span class="label label-success" title="{% if slot.veditor_email_sent_at %}{{ slot.veditor_email_sent_at|utc|date:'Y-m-d H:i' }} UTC{% endif %}">
+                                                <i class="fa fa-envelope"></i>
+                                                {% if slot.veditor_email_sent_at %}
+                                                    {% trans "Notified" %} ({{ slot.veditor_email_sent_at|utc|date:"Y-m-d H:i" }} UTC)
+                                                {% else %}
+                                                    {% trans "Notified" %}
+                                                {% endif %}
+                                            </span>
+                                        {% endif %}
+                                    </div>
 
                                     {% if slot.submission.speakers.exists %}
                                         <form method="post" action="" class="veditor-table-action-form">
@@ -480,7 +543,12 @@
                                             <input type="hidden" name="talk_id" value="{{ slot.submission.code|default:slot.id }}">
                                             <input type="hidden" name="external_id" value="{{ slot.submission.code|default:slot.id }}">
                                             <button type="submit" class="btn btn-default btn-xs" title="{% trans 'Dispatch single sign-on review link to confirmed talk speakers' %}">
-                                                <i class="fa fa-envelope-o"></i> {% trans "Send Review Link" %}
+                                                <i class="fa fa-envelope-o"></i>
+                                                {% if slot.veditor_email_sent %}
+                                                    {% trans "Resend Review Link" %}
+                                                {% else %}
+                                                    {% trans "Send Review Link" %}
+                                                {% endif %}
                                             </button>
                                         </form>
                                     {% endif %}

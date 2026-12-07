@@ -54,6 +54,7 @@ def configured_event():
             "veditor_api_key": "test-veditor-api-key-12345",
             "veditor_api_base_url": "http://localhost:8080",
             "mail_from": "summit@fossasia.org",
+            "speaker_email_mode": "automatic",
         }
     )
     return SimpleNamespace(
@@ -349,6 +350,7 @@ def test_process_talk_approved_unconfigured_veditor_client(submission, mock_task
                 event_id=bare_event.id,
                 talk_id="12",
                 external_id=submission.code,
+                manual=True,
             )
 
 
@@ -767,3 +769,145 @@ def test_on_schedule_release_ignores_substring_plugin(configured_event):
     ):
         on_schedule_release(sender=configured_event)
         mock_delay.assert_not_called()
+
+
+def test_process_talk_approved_defaults_to_manual_mode(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify new/unconfigured events default to manual email mode and defer automatic sending."""
+    configured_event.settings.data.pop("speaker_email_mode", None)
+
+    result = process_talk_approved(
+        event_id=configured_event.id,
+        talk_id="55",
+        external_id=submission.code,
+    )
+
+    assert result["status"] == "deferred"
+    assert result["reason"] == "manual_email_mode"
+    assert result["sent_count"] == 0
+    assert len(mock_tasks_orm["queued_mails"]) == 0
+
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["clip_ready"] is True
+    assert state.get("email_sent") is None
+
+
+def test_process_talk_approved_manual_mode_sends_when_manual_or_forced(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify manual mode defers webhook calls but allows manual organizer dispatch."""
+    configured_event.settings.set("speaker_email_mode", "manual")
+
+    deferred = process_talk_approved(
+        event_id=configured_event.id,
+        talk_id="55",
+        external_id=submission.code,
+    )
+    assert deferred["status"] == "deferred"
+    assert len(mock_tasks_orm["queued_mails"]) == 0
+
+    with patch("veditor.tasks.VEditorClient.request_sso_jwt", return_value="manual-jwt"):
+        sent = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+            manual=True,
+        )
+
+    assert sent["status"] == "success"
+    assert sent["sent_count"] == 1
+    assert len(mock_tasks_orm["queued_mails"]) == 1
+
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["clip_ready"] is True
+    assert state["email_sent"] is True
+    assert "email_sent_at" in state
+    assert speaker_user.email in state["recipients"]
+
+
+def test_process_talk_approved_automatic_mode_prevents_duplicate_after_cache_clear(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify re-checking a talk in automatic mode does not resend even if cache is cleared."""
+    configured_event.settings.set("speaker_email_mode", "automatic")
+
+    with patch("veditor.tasks.VEditorClient.request_sso_jwt", return_value="auto-jwt"):
+        first = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+        assert first["status"] == "success"
+        assert first["sent_count"] == 1
+
+        # Simulate cache eviction / expiration
+        cache.clear()
+
+        second = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+        assert second["status"] == "skipped"
+        assert second["sent_count"] == 0
+        assert speaker_user.email in second["skipped"]
+        assert len(mock_tasks_orm["queued_mails"]) == 1
+
+
+def test_process_talk_approved_forced_does_not_mark_unready_talk_ready(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify forced manual dispatch does not falsely mark an unready talk as clip_ready."""
+    with patch("veditor.tasks.VEditorClient.request_sso_jwt", return_value="forced-jwt"):
+        sent = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+            force=True,
+        )
+
+    assert sent["status"] == "success"
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["email_sent"] is True
+    assert not state.get("clip_ready")
+
+
+def test_process_talk_approved_persists_earlier_speaker_on_later_failure(configured_event, submission, speaker_user, co_speaker_user, mock_tasks_orm):
+    """Verify first speaker's delivery is persisted immediately even if a subsequent speaker raises."""
+    configured_event.settings.set("speaker_email_mode", "automatic")
+    submission.speakers.add(co_speaker_user)
+
+    with (
+        patch("veditor.tasks.VEditorClient.request_sso_jwt", side_effect=["tok1", VEditorNetworkError("timeout")]),
+        pytest.raises(VEditorNetworkError),
+    ):
+        process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["email_sent"] is True
+    assert state["recipients"] == [speaker_user.email]
+
+
+def test_process_talk_approved_atomic_claim_prevents_concurrent_duplicate(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify atomic cache claim skips delivery if another worker already claimed the recipient."""
+    configured_event.settings.set("speaker_email_mode", "automatic")
+
+    with (
+        patch("veditor.tasks.cache.add", return_value=False),
+        patch("veditor.tasks.VEditorClient.request_sso_jwt") as mock_sso,
+    ):
+        result = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    assert result["status"] == "skipped"
+    assert result["sent_count"] == 0
+    assert speaker_user.email in result["skipped"]
+    mock_sso.assert_not_called()

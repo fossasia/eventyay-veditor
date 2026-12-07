@@ -25,6 +25,13 @@ from .exceptions import (
     VEditorNetworkError,
 )
 from .operational_log import traced_job
+from .state import (
+    EMAIL_MODE_MANUAL,
+    get_speaker_email_mode,
+    get_talk_email_state,
+    mark_talk_clip_ready,
+    mark_talk_email_sent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +56,7 @@ except ImportError:
 @task_decorator(
     name="veditor.process_talk_approved",
     bind=True,
-    autoretry_for=(VEditorNetworkError,),
+    autoretry_for=(VEditorNetworkError, DatabaseError),
     retry_backoff=True,
     max_retries=3,
 )
@@ -61,6 +68,7 @@ def process_talk_approved(
     external_id: str | None = None,
     raw_payload: dict[str, Any] | None = None,
     force: bool = False,
+    manual: bool = False,
 ) -> dict[str, Any]:
     """Process a talk.approved signal from VEditor and dispatch magic links to speakers.
 
@@ -160,6 +168,33 @@ def process_talk_approved(
                 "submission_code": submission.code,
             }
 
+        submission_key = str(getattr(submission, "code", None) or getattr(submission, "id", None) or external_id or talk_id)
+        if not manual and not force:
+            mark_talk_clip_ready(
+                event_obj,
+                submission_key,
+                veditor_talk_id=talk_id if str(talk_id or "").isdigit() else None,
+            )
+
+        email_mode = get_speaker_email_mode(event_obj)
+        if not manual and not force and email_mode == EMAIL_MODE_MANUAL:
+            logger.info(
+                "Event %s is in manual email mode; marked talk %s as ready without sending speaker email",
+                getattr(event_obj, "slug", event_id),
+                submission_key,
+            )
+            return {
+                "status": "deferred",
+                "reason": "manual_email_mode",
+                "event_id": getattr(event_obj, "id", None),
+                "talk_id": str(talk_id or external_id or submission_key),
+                "external_id": external_id or getattr(submission, "code", None),
+                "sent_count": 0,
+                "recipients": [],
+                "skipped": [],
+                "failed": [],
+            }
+
         # 3. Resolve Speakers
         speakers = list(submission.speakers.all()) if hasattr(submission, "speakers") else []
         if not speakers:
@@ -206,6 +241,9 @@ def process_talk_approved(
 
         missing_email_speakers: list[str] = []
         task_id_val = getattr(getattr(self, "request", None), "id", None)
+        persisted_state = get_talk_email_state(event_obj, submission_key)
+        persisted_recipients = {str(r).strip().lower() for r in persisted_state.get("recipients", []) if r}
+        persisted_email_sent = bool(persisted_state.get("email_sent"))
 
         for speaker in speakers:
             speaker_email = getattr(speaker, "email", None)
@@ -216,8 +254,9 @@ def process_talk_approved(
                 missing_email_speakers.append(speaker_name)
                 continue
 
-            # Idempotency check across retries and duplicate webhooks
+            # Idempotency check across retries, duplicate webhooks, and persisted email state
             delivery_key = f"veditor:sent_review:{getattr(event_obj, 'id', '')}:{getattr(submission, 'id', '')}:{speaker_email}"
+            claim_key = f"veditor:claiming_review:{getattr(event_obj, 'id', '')}:{getattr(submission, 'id', '')}:{speaker_email}"
             task_sent_key = f"veditor:task_delivery:{task_id_val}:{speaker_email}" if task_id_val else None
 
             # Prevent duplicate email to already-sent speaker on Celery task retry
@@ -226,10 +265,12 @@ def process_talk_approved(
                 skipped_recipients.append(speaker_email)
                 continue
 
-            if not force and cache.get(delivery_key):
-                logger.info("Speaker review already dispatched for speaker_id=%s, skipping", speaker_pk)
-                skipped_recipients.append(speaker_email)
-                continue
+            already_notified = str(speaker_email).strip().lower() in persisted_recipients or (persisted_email_sent and not persisted_recipients)
+            if not force:
+                if cache.get(delivery_key) or already_notified or not cache.add(claim_key, True, timeout=300):
+                    logger.info("Speaker review already dispatched for speaker_id=%s, skipping", speaker_pk)
+                    skipped_recipients.append(speaker_email)
+                    continue
 
             display_name = getattr(speaker, "fullname", None) or getattr(speaker, "name", None)
             if not display_name and hasattr(speaker, "get_display_name"):
@@ -257,6 +298,8 @@ def process_talk_approved(
                     expires_in_seconds=expires_in_seconds,
                 )
             except VEditorNetworkError:
+                if not force:
+                    cache.delete(claim_key)
                 logger.warning(
                     "Transient network failure requesting SSO token for talk %s (speaker_id=%s); triggering retry",
                     resolved_talk_id,
@@ -264,6 +307,8 @@ def process_talk_approved(
                 )
                 raise
             except (VEditorError, ValueError) as exc:
+                if not force:
+                    cache.delete(claim_key)
                 logger.error(
                     "Failed to generate speaker SSO token for talk %s (speaker_id=%s, error=%s)",
                     resolved_talk_id,
@@ -290,38 +335,49 @@ def process_talk_approved(
             body_text = render_to_string("veditor/mail/speaker_review.txt", context)
 
             # Dispatch using native Eventyay QueuedMail when available, else fallback to EmailMultiAlternatives
-            if QueuedMail is not None:
-                recipient_locale = str(getattr(speaker, "locale", None) or getattr(event_obj, "locale", None) or "en")[:32]
-                mail_obj = QueuedMail.objects.create(
-                    event=event_obj,
-                    to=str(speaker_email)[:1000],
-                    subject=subject,
-                    text=body_text,
-                    locale=recipient_locale,
-                )
-                speaker_pk = getattr(speaker, "pk", None) or getattr(speaker, "id", None)
-                if speaker_pk and hasattr(mail_obj, "to_users"):
-                    mail_obj.to_users.add(speaker)
-                if hasattr(mail_obj, "submissions"):
-                    mail_obj.submissions.add(submission)
-                mail_obj.send()
-            else:
-                body_html = render_to_string("veditor/mail/speaker_review.html", context)
-                sender = (event_obj.settings.get("mail_from") if hasattr(event_obj, "settings") else None) or getattr(
-                    settings, "DEFAULT_FROM_EMAIL", "noreply@eventyay.com"
-                )
-                msg = EmailMultiAlternatives(
-                    subject=subject,
-                    body=body_text,
-                    from_email=sender,
-                    to=[speaker_email],
-                )
-                msg.attach_alternative(body_html, "text/html")
-                msg.send(fail_silently=False)
+            try:
+                if QueuedMail is not None:
+                    recipient_locale = str(getattr(speaker, "locale", None) or getattr(event_obj, "locale", None) or "en")[:32]
+                    mail_obj = QueuedMail.objects.create(
+                        event=event_obj,
+                        to=str(speaker_email)[:1000],
+                        subject=subject,
+                        text=body_text,
+                        locale=recipient_locale,
+                    )
+                    speaker_pk = getattr(speaker, "pk", None) or getattr(speaker, "id", None)
+                    if speaker_pk and hasattr(mail_obj, "to_users"):
+                        mail_obj.to_users.add(speaker)
+                    if hasattr(mail_obj, "submissions"):
+                        mail_obj.submissions.add(submission)
+                    mail_obj.send()
+                else:
+                    body_html = render_to_string("veditor/mail/speaker_review.html", context)
+                    sender = (event_obj.settings.get("mail_from") if hasattr(event_obj, "settings") else None) or getattr(
+                        settings, "DEFAULT_FROM_EMAIL", "noreply@eventyay.com"
+                    )
+                    msg = EmailMultiAlternatives(
+                        subject=subject,
+                        body=body_text,
+                        from_email=sender,
+                        to=[speaker_email],
+                    )
+                    msg.attach_alternative(body_html, "text/html")
+                    msg.send(fail_silently=False)
+            except Exception:
+                if not force:
+                    cache.delete(claim_key)
+                raise
 
             if task_sent_key:
                 cache.set(task_sent_key, True, timeout=86400)
             cache.set(delivery_key, True, timeout=86400 * 7)
+            mark_talk_email_sent(
+                event_obj,
+                submission_key,
+                recipients=[speaker_email],
+                veditor_talk_id=resolved_talk_id,
+            )
 
             sent_recipients.append(speaker_email)
             logger.info("Dispatched speaker review magic link for talk %s (speaker_id=%s)", resolved_talk_id, speaker_pk)
