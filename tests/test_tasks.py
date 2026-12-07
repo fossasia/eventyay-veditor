@@ -851,3 +851,63 @@ def test_process_talk_approved_automatic_mode_prevents_duplicate_after_cache_cle
         assert second["sent_count"] == 0
         assert speaker_user.email in second["skipped"]
         assert len(mock_tasks_orm["queued_mails"]) == 1
+
+
+def test_process_talk_approved_forced_does_not_mark_unready_talk_ready(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify forced manual dispatch does not falsely mark an unready talk as clip_ready."""
+    with patch("veditor.tasks.VEditorClient.request_sso_jwt", return_value="forced-jwt"):
+        sent = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+            force=True,
+        )
+
+    assert sent["status"] == "success"
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["email_sent"] is True
+    assert not state.get("clip_ready")
+
+
+def test_process_talk_approved_persists_earlier_speaker_on_later_failure(configured_event, submission, speaker_user, co_speaker_user, mock_tasks_orm):
+    """Verify first speaker's delivery is persisted immediately even if a subsequent speaker raises."""
+    configured_event.settings.set("speaker_email_mode", "automatic")
+    submission.speakers.add(co_speaker_user)
+
+    with (
+        patch("veditor.tasks.VEditorClient.request_sso_jwt", side_effect=["tok1", VEditorNetworkError("timeout")]),
+        pytest.raises(VEditorNetworkError),
+    ):
+        process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    from veditor.state import get_talk_email_state
+
+    state = get_talk_email_state(configured_event, submission.code)
+    assert state["email_sent"] is True
+    assert state["recipients"] == [speaker_user.email]
+
+
+def test_process_talk_approved_atomic_claim_prevents_concurrent_duplicate(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify atomic cache claim skips delivery if another worker already claimed the recipient."""
+    configured_event.settings.set("speaker_email_mode", "automatic")
+
+    with (
+        patch("veditor.tasks.cache.add", return_value=False),
+        patch("veditor.tasks.VEditorClient.request_sso_jwt") as mock_sso,
+    ):
+        result = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    assert result["status"] == "skipped"
+    assert result["sent_count"] == 0
+    assert speaker_user.email in result["skipped"]
+    mock_sso.assert_not_called()

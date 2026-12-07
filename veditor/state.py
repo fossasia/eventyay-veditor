@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+
+from django.db import transaction
+
+try:
+    from eventyay.base.models import Event
+except ImportError:
+    Event = None  # type: ignore
 
 logger = logging.getLogger(__name__)
 
 EMAIL_MODE_MANUAL = "manual"
 EMAIL_MODE_AUTOMATIC = "automatic"
 TALK_EMAIL_STATES_SETTING = "veditor_talk_email_states"
+
+_STATE_LOCK = threading.RLock()
 
 
 def get_speaker_email_mode(event: Any) -> str:
@@ -55,6 +66,38 @@ def _save_talk_email_states(event: Any, states: dict[str, dict[str, Any]]) -> No
     event.settings.set(TALK_EMAIL_STATES_SETTING, json.dumps(states))
 
 
+def _update_talk_email_state(
+    event: Any,
+    talk_key: str | int,
+    updater: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically read-modify-write a single talk's state in the event-wide map."""
+    key = str(talk_key).strip()
+    if not key or event is None or not hasattr(event, "settings"):
+        return {}
+
+    with _STATE_LOCK:
+        is_orm_event = Event is not None and isinstance(event, Event) and getattr(event, "pk", None) is not None
+        if is_orm_event:
+            with transaction.atomic():
+                locked_event = Event.objects.select_for_update().filter(pk=event.pk).first() or event
+                if hasattr(locked_event.settings, "flush"):
+                    locked_event.settings.flush()
+                states = get_talk_email_states(locked_event)
+                entry = updater(dict(states.get(key, {})))
+                states[key] = entry
+                _save_talk_email_states(locked_event, states)
+            if event is not locked_event and hasattr(event.settings, "flush"):
+                event.settings.flush()
+            return entry
+
+        states = get_talk_email_states(event)
+        entry = updater(dict(states.get(key, {})))
+        states[key] = entry
+        _save_talk_email_states(event, states)
+        return entry
+
+
 def get_talk_email_state(event: Any, talk_key: str | int | None) -> dict[str, Any]:
     """Return the stored state dictionary for a single talk key."""
     if talk_key is None or str(talk_key).strip() == "":
@@ -69,19 +112,16 @@ def mark_talk_clip_ready(
     veditor_talk_id: str | int | None = None,
 ) -> dict[str, Any]:
     """Record that a talk's clip is ready for speaker review."""
-    key = str(talk_key).strip()
-    if not key:
-        return {}
-    states = get_talk_email_states(event)
-    entry = dict(states.get(key, {}))
-    now_iso = datetime.now(UTC).isoformat()
-    entry["clip_ready"] = True
-    entry.setdefault("clip_ready_at", now_iso)
-    if veditor_talk_id is not None and str(veditor_talk_id).strip():
-        entry["veditor_talk_id"] = str(veditor_talk_id).strip()
-    states[key] = entry
-    _save_talk_email_states(event, states)
-    return entry
+
+    def _apply(entry: dict[str, Any]) -> dict[str, Any]:
+        now_iso = datetime.now(UTC).isoformat()
+        entry["clip_ready"] = True
+        entry.setdefault("clip_ready_at", now_iso)
+        if veditor_talk_id is not None and str(veditor_talk_id).strip():
+            entry["veditor_talk_id"] = str(veditor_talk_id).strip()
+        return entry
+
+    return _update_talk_email_state(event, talk_key, _apply)
 
 
 def mark_talk_email_sent(
@@ -91,23 +131,19 @@ def mark_talk_email_sent(
     veditor_talk_id: str | int | None = None,
 ) -> dict[str, Any]:
     """Record that speaker review email(s) were sent for a talk."""
-    key = str(talk_key).strip()
-    if not key:
-        return {}
-    states = get_talk_email_states(event)
-    entry = dict(states.get(key, {}))
-    now_iso = datetime.now(UTC).isoformat()
-    entry["clip_ready"] = True
-    entry.setdefault("clip_ready_at", now_iso)
-    entry["email_sent"] = True
-    entry["email_sent_at"] = now_iso
-    if recipients is not None:
-        entry["recipients"] = [str(r) for r in recipients if r]
-    if veditor_talk_id is not None and str(veditor_talk_id).strip():
-        entry["veditor_talk_id"] = str(veditor_talk_id).strip()
-    states[key] = entry
-    _save_talk_email_states(event, states)
-    return entry
+
+    def _apply(entry: dict[str, Any]) -> dict[str, Any]:
+        now_iso = datetime.now(UTC).isoformat()
+        entry["email_sent"] = True
+        entry["email_sent_at"] = now_iso
+        if recipients is not None:
+            existing = [str(r) for r in entry.get("recipients", []) if r]
+            entry["recipients"] = list(dict.fromkeys([*existing, *(str(r) for r in recipients if r)]))
+        if veditor_talk_id is not None and str(veditor_talk_id).strip():
+            entry["veditor_talk_id"] = str(veditor_talk_id).strip()
+        return entry
+
+    return _update_talk_email_state(event, talk_key, _apply)
 
 
 def has_talk_email_been_sent(event: Any, talk_key: str | int | None) -> bool:

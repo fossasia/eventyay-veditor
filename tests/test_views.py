@@ -1721,6 +1721,41 @@ def test_connect_view_renders_ready_and_notified_status(event, organizer_user, r
     talks = response.context_data["talks"]
     assert talks[0].veditor_clip_ready is True
     assert talks[0].veditor_email_sent is False
-    assert talks[1].veditor_clip_ready is True
+    assert talks[1].veditor_clip_ready is False
     assert talks[1].veditor_email_sent is True
     assert talks[1].veditor_email_sent_at is not None
+
+
+def test_connect_view_bulk_send_reports_partial_failure(event, organizer_user, rf):
+    """Verify bulk_send_speaker_links surfaces failed speakers even when another speaker succeeded."""
+    request = setup_request(
+        rf.post(
+            reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}),
+            data={
+                "action": "bulk_send_speaker_links",
+                "selected_talks": ["TALK-PARTIAL"],
+            },
+        )
+    )
+    request.user = organizer_user
+    request.event = event
+    request.organizer = event.organizer
+
+    partial_result = {
+        "status": "success",
+        "sent_count": 1,
+        "recipients": ["alice@example.com"],
+        "failed": [{"email": "bob@example.com", "error": "SSO error"}],
+    }
+
+    with (
+        patch("veditor.views.settings.DEBUG", True),
+        patch("veditor.views.process_talk_approved", return_value=partial_result),
+    ):
+        view = ConnectView.as_view()
+        response = view(request, organizer=event.organizer.slug, event=event.slug)
+
+    assert response.status_code == 302
+    messages_list = [str(m.message) for m in request._messages]
+    assert any("Dispatched 1 speaker review email(s) across 1 talk(s)." in m for m in messages_list)
+    assert any("Failed to dispatch speaker review links for: TALK-PARTIAL" in m for m in messages_list)

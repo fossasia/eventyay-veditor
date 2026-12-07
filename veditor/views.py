@@ -529,6 +529,17 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
             sent_email_count = 0
             failed_talks: list[str] = []
 
+            def _record_bulk_result(talk_key: str, res: Any) -> None:
+                nonlocal sent_talk_count, sent_email_count
+                if not isinstance(res, dict):
+                    return
+                count = int(res.get("sent_count", 0) or 0)
+                if count > 0:
+                    sent_talk_count += 1
+                    sent_email_count += count
+                if res.get("status") == "error" or res.get("failed"):
+                    failed_talks.append(talk_key)
+
             for talk_key in selected_talks:
                 if getattr(settings, "DEBUG", False):
                     try:
@@ -538,14 +549,11 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                             external_id=talk_key,
                             force=True,
                         )
-                        if isinstance(result, dict) and result.get("sent_count", 0) > 0:
-                            sent_talk_count += 1
-                            sent_email_count += int(result.get("sent_count", 0))
-                        elif isinstance(result, dict) and result.get("status") == "error":
-                            failed_talks.append(talk_key)
-                        continue
+                        _record_bulk_result(talk_key, result)
                     except Exception as exc:
-                        logger.warning("Direct bulk dispatch failed for %s, falling back to celery: %s", talk_key, exc)
+                        logger.warning("Direct bulk dispatch failed for %s: %s", talk_key, exc)
+                        failed_talks.append(talk_key)
+                    continue
 
                 try:
                     process_talk_approved.delay(
@@ -563,11 +571,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                             external_id=talk_key,
                             force=True,
                         )
-                        if isinstance(result, dict) and result.get("sent_count", 0) > 0:
-                            sent_talk_count += 1
-                            sent_email_count += int(result.get("sent_count", 0))
-                        elif isinstance(result, dict) and result.get("status") == "error":
-                            failed_talks.append(talk_key)
+                        _record_bulk_result(talk_key, result)
                     except Exception as exc:
                         logger.exception("Speaker review bulk dispatch failed for %s: %s", talk_key, exc)
                         failed_talks.append(talk_key)

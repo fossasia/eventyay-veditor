@@ -9,7 +9,7 @@ A plugin for [Eventyay](https://github.com/fossasia/eventyay) that integrates [V
 - **Talk & Schedule Synchronization**: Maps Eventyay scheduled sessions to VEditor talks via atomic bulk upsert (`POST /events/{id}/talks/bulk`) using stable `external_id` identifiers.
 - **Single Sign-On (SSO) Handoff**: Allows event organizers to launch VEditor Studio directly from the Eventyay dashboard using short-lived SSO JWTs.
 - **Inbound Webhook Receiver**: Receives HMAC-SHA256-signed pipeline lifecycle events (`X-Veditor-Signature`) from VEditor.
-- **Automated Speaker Notifications**: Enqueues background Celery tasks on `talk.approved` / `talk.bounds_pending` to generate speaker-scoped review magic links and email speakers.
+- **Configurable Speaker Notifications**: Enqueues background Celery tasks on `talk.approved` / `talk.bounds_pending` to mark clips as ready for review. In **Manual** mode (default), organizers review and send or resend magic links individually or in bulk from the dashboard; in **Automatic** mode, speaker-scoped review magic links are emailed immediately.
 - **Public Schedule Integration**: Attaches published recording URLs directly to talk submissions and public session resources on `talk.published`.
 
 ---
@@ -209,8 +209,8 @@ https://<your-eventyay-domain>/api/v1/veditor/webhook/
 | Event | Direction | Description |
 | :--- | :--- | :--- |
 | `ping` | Inbound | Connectivity test. Returns `{"status": "pong"}` when HMAC signature is valid. |
-| `talk.bounds_pending` | Inbound | Candidate cut points ready. Dispatches speaker magic links via background email. |
-| `talk.approved` | Inbound | Cut approved. Dispatches speaker magic links via background email. |
+| `talk.bounds_pending` | Inbound | Candidate cut points ready. Marks talk ready and dispatches speaker magic links automatically if Automatic email mode is enabled (or defers for manual organizer dispatch in Manual mode). |
+| `talk.approved` | Inbound | Cut approved. Marks talk ready and dispatches speaker magic links automatically if Automatic email mode is enabled (or defers for manual organizer dispatch in Manual mode). |
 | `talk.published` | Inbound | Video finalized. Attaches recording URL to submission and adds public schedule resource. |
 
 ### Signature Verification & Replay Protection
