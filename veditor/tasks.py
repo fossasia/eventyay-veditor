@@ -24,6 +24,13 @@ from .exceptions import (
     VEditorError,
     VEditorNetworkError,
 )
+from .state import (
+    EMAIL_MODE_MANUAL,
+    get_speaker_email_mode,
+    get_talk_email_state,
+    mark_talk_clip_ready,
+    mark_talk_email_sent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +66,7 @@ def process_talk_approved(
     external_id: str | None = None,
     raw_payload: dict[str, Any] | None = None,
     force: bool = False,
+    manual: bool = False,
 ) -> dict[str, Any]:
     """Process a talk.approved signal from VEditor and dispatch magic links to speakers.
 
@@ -158,6 +166,33 @@ def process_talk_approved(
                 "submission_code": submission.code,
             }
 
+        submission_key = str(getattr(submission, "code", None) or getattr(submission, "id", None) or external_id or talk_id)
+        if not manual:
+            mark_talk_clip_ready(
+                event_obj,
+                submission_key,
+                veditor_talk_id=talk_id if str(talk_id or "").isdigit() else None,
+            )
+
+        email_mode = get_speaker_email_mode(event_obj)
+        if not manual and not force and email_mode == EMAIL_MODE_MANUAL:
+            logger.info(
+                "Event %s is in manual email mode; marked talk %s as ready without sending speaker email",
+                getattr(event_obj, "slug", event_id),
+                submission_key,
+            )
+            return {
+                "status": "deferred",
+                "reason": "manual_email_mode",
+                "event_id": getattr(event_obj, "id", None),
+                "talk_id": str(talk_id or external_id or submission_key),
+                "external_id": external_id or getattr(submission, "code", None),
+                "sent_count": 0,
+                "recipients": [],
+                "skipped": [],
+                "failed": [],
+            }
+
         # 3. Resolve Speakers
         speakers = list(submission.speakers.all()) if hasattr(submission, "speakers") else []
         if not speakers:
@@ -204,6 +239,9 @@ def process_talk_approved(
 
         missing_email_speakers: list[str] = []
         task_id_val = getattr(getattr(self, "request", None), "id", None)
+        persisted_state = get_talk_email_state(event_obj, submission_key)
+        persisted_recipients = {str(r).strip().lower() for r in persisted_state.get("recipients", []) if r}
+        persisted_email_sent = bool(persisted_state.get("email_sent"))
 
         for speaker in speakers:
             speaker_email = getattr(speaker, "email", None)
@@ -213,7 +251,7 @@ def process_talk_approved(
                 missing_email_speakers.append(speaker_name)
                 continue
 
-            # Idempotency check across retries and duplicate webhooks
+            # Idempotency check across retries, duplicate webhooks, and persisted email state
             delivery_key = f"veditor:sent_review:{getattr(event_obj, 'id', '')}:{getattr(submission, 'id', '')}:{speaker_email}"
             task_sent_key = f"veditor:task_delivery:{task_id_val}:{speaker_email}" if task_id_val else None
 
@@ -223,7 +261,8 @@ def process_talk_approved(
                 skipped_recipients.append(speaker_email)
                 continue
 
-            if not force and cache.get(delivery_key):
+            already_notified = str(speaker_email).strip().lower() in persisted_recipients or (persisted_email_sent and not persisted_recipients)
+            if not force and (cache.get(delivery_key) or already_notified):
                 logger.info("Speaker review already dispatched to %s, skipping", speaker_email)
                 skipped_recipients.append(speaker_email)
                 continue
@@ -319,6 +358,15 @@ def process_talk_approved(
 
         for s_name in missing_email_speakers:
             failed_recipients.append({"speaker": s_name, "error": "missing_email"})
+
+        if sent_recipients:
+            merged_recipients = list(dict.fromkeys([*persisted_state.get("recipients", []), *sent_recipients]))
+            mark_talk_email_sent(
+                event_obj,
+                submission_key,
+                recipients=merged_recipients,
+                veditor_talk_id=resolved_talk_id,
+            )
 
         if not sent_recipients and not skipped_recipients and missing_email_speakers:
             return {

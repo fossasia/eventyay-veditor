@@ -31,6 +31,12 @@ from eventyay.control.permissions import EventPermissionRequiredMixin
 from .client import VEditorClient
 from .exceptions import VEditorConfigError, VEditorError
 from .forms import RoomRecordingAttachmentForm, VEditorSettingsForm
+from .state import (
+    EMAIL_MODE_MANUAL,
+    get_speaker_email_mode,
+    get_talk_email_states,
+    parse_state_timestamp,
+)
 from .tasks import process_talk_approved
 
 logger = logging.getLogger(__name__)
@@ -105,6 +111,15 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
         context["talks_count"] = len(talk_slots)
         context["recorded_submission_ids"] = self.get_recorded_submission_ids(talk_slots)
 
+        talk_email_states = get_talk_email_states(event)
+        for slot in talk_slots:
+            sub = getattr(slot, "submission", None)
+            talk_key = str(getattr(sub, "code", None) or getattr(sub, "id", None) or getattr(slot, "id", "") or "")
+            t_state = talk_email_states.get(talk_key, {}) if talk_key else {}
+            slot.veditor_clip_ready = bool(t_state.get("clip_ready"))
+            slot.veditor_email_sent = bool(t_state.get("email_sent"))
+            slot.veditor_email_sent_at = parse_state_timestamp(t_state.get("email_sent_at"))
+
         start_date = getattr(event, "date_from", None)
         end_date = getattr(event, "date_to", None)
         event_duration_days = 1
@@ -167,17 +182,21 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
             except (ValueError, TypeError):
                 saved_review_days = 7
 
+        saved_email_mode = get_speaker_email_mode(event)
+
         if "form" not in context:
             context["form"] = VEditorSettingsForm(
                 initial={
                     "veditor_api_base_url": saved_url,
                     "speaker_review_window_days": saved_review_days,
+                    "speaker_email_mode": saved_email_mode,
                 },
                 has_existing_key=has_saved_key,
                 has_existing_secret=has_event_secret,
             )
 
         context["speaker_review_window_days"] = saved_review_days
+        context["speaker_email_mode"] = saved_email_mode
 
         if "room_form" not in context:
             context["room_form"] = RoomRecordingAttachmentForm(event=event)
@@ -294,6 +313,12 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                         else:
                             event.settings.set("speaker_review_window_days", 7)
 
+                    if "speaker_email_mode" in request.POST:
+                        event.settings.set(
+                            "speaker_email_mode",
+                            form.cleaned_data.get("speaker_email_mode") or EMAIL_MODE_MANUAL,
+                        )
+
                 messages.success(request, _("VEditor connection settings saved successfully."))
                 return redirect(
                     reverse(
@@ -404,6 +429,94 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                 context = self.get_context_data(**kwargs)
                 context["room_form"] = room_form
                 return self.render_to_response(context)
+
+        elif action == "bulk_send_speaker_links":
+            raw_selected = request.POST.getlist("selected_talks")
+            selected_talks = list(dict.fromkeys(str(v).strip() for v in raw_selected if str(v).strip()))
+            if not selected_talks:
+                messages.error(request, _("No talks selected for speaker review link dispatch."))
+                return redirect(
+                    reverse(
+                        "plugins:veditor:connect",
+                        kwargs={"organizer": event.organizer.slug, "event": event.slug},
+                    )
+                )
+
+            queued_count = 0
+            sent_talk_count = 0
+            sent_email_count = 0
+            failed_talks: list[str] = []
+
+            for talk_key in selected_talks:
+                if getattr(settings, "DEBUG", False):
+                    try:
+                        result = process_talk_approved(
+                            event_id=getattr(event, "id", None),
+                            talk_id=talk_key,
+                            external_id=talk_key,
+                            force=True,
+                        )
+                        if isinstance(result, dict) and result.get("sent_count", 0) > 0:
+                            sent_talk_count += 1
+                            sent_email_count += int(result.get("sent_count", 0))
+                        elif isinstance(result, dict) and result.get("status") == "error":
+                            failed_talks.append(talk_key)
+                        continue
+                    except Exception as exc:
+                        logger.warning("Direct bulk dispatch failed for %s, falling back to celery: %s", talk_key, exc)
+
+                try:
+                    process_talk_approved.delay(
+                        event_id=getattr(event, "id", None),
+                        talk_id=talk_key,
+                        external_id=talk_key,
+                        force=True,
+                    )
+                    queued_count += 1
+                except Exception:
+                    try:
+                        result = process_talk_approved(
+                            event_id=getattr(event, "id", None),
+                            talk_id=talk_key,
+                            external_id=talk_key,
+                            force=True,
+                        )
+                        if isinstance(result, dict) and result.get("sent_count", 0) > 0:
+                            sent_talk_count += 1
+                            sent_email_count += int(result.get("sent_count", 0))
+                        elif isinstance(result, dict) and result.get("status") == "error":
+                            failed_talks.append(talk_key)
+                    except Exception as exc:
+                        logger.exception("Speaker review bulk dispatch failed for %s: %s", talk_key, exc)
+                        failed_talks.append(talk_key)
+
+            if queued_count > 0:
+                messages.success(
+                    request,
+                    _("Speaker review links have been queued for {count} selected talk(s).").format(count=queued_count),
+                )
+            elif sent_talk_count > 0:
+                messages.success(
+                    request,
+                    _("Dispatched {emails} speaker review email(s) across {talks} talk(s).").format(
+                        emails=sent_email_count,
+                        talks=sent_talk_count,
+                    ),
+                )
+            if failed_talks:
+                messages.error(
+                    request,
+                    _("Failed to dispatch speaker review links for: {talks}").format(talks=", ".join(failed_talks)),
+                )
+            elif queued_count == 0 and sent_talk_count == 0:
+                messages.warning(request, _("No speaker review links were dispatched for the selected talks."))
+
+            return redirect(
+                reverse(
+                    "plugins:veditor:connect",
+                    kwargs={"organizer": event.organizer.slug, "event": event.slug},
+                )
+            )
 
         elif action == "resend_speaker_link":
             talk_id = request.POST.get("talk_id")

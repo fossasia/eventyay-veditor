@@ -1596,3 +1596,131 @@ def test_connect_view_post_sync_schedule_creates_event_before_lookup(event, orga
         mock_client.sync_event.assert_called_once_with(event=event)
         mock_client.sync_talks.assert_called_once_with(event_id=999, talk_slots=[])
         assert not mock_client.get_scoped_event_id.called
+
+
+def test_connect_view_email_mode_defaults_to_manual_and_saves(event, organizer_user, rf):
+    """Verify speaker_email_mode defaults to manual and persists per-event changes."""
+    get_req = setup_request(rf.get(reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug})))
+    get_req.user = organizer_user
+    get_req.event = event
+    get_req.organizer = event.organizer
+
+    view = ConnectView.as_view()
+    get_resp = view(get_req, organizer=event.organizer.slug, event=event.slug)
+    assert get_resp.status_code == 200
+    assert get_resp.context_data["speaker_email_mode"] == "manual"
+    assert get_resp.context_data["form"].initial["speaker_email_mode"] == "manual"
+
+    post_req = setup_request(
+        rf.post(
+            reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}),
+            data={
+                "action": "save_settings",
+                "veditor_api_key": "test-key",
+                "speaker_email_mode": "automatic",
+            },
+        )
+    )
+    post_req.user = organizer_user
+    post_req.event = event
+    post_req.organizer = event.organizer
+
+    post_resp = view(post_req, organizer=event.organizer.slug, event=event.slug)
+    assert post_resp.status_code == 302
+    assert event.settings.get("speaker_email_mode") == "automatic"
+
+
+def test_connect_view_bulk_send_speaker_links(event, organizer_user, rf):
+    """Verify bulk_send_speaker_links dispatches force=True for each unique selected talk."""
+    request = setup_request(
+        rf.post(
+            reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}),
+            data={
+                "action": "bulk_send_speaker_links",
+                "selected_talks": ["TALK-1", "TALK-2", "TALK-1"],
+            },
+        )
+    )
+    request.user = organizer_user
+    request.event = event
+    request.organizer = event.organizer
+
+    with patch("veditor.views.process_talk_approved.delay") as mock_delay:
+        view = ConnectView.as_view()
+        response = view(request, organizer=event.organizer.slug, event=event.slug)
+
+    assert response.status_code == 302
+    assert mock_delay.call_count == 2
+    mock_delay.assert_any_call(event_id=event.id, talk_id="TALK-1", external_id="TALK-1", force=True)
+    mock_delay.assert_any_call(event_id=event.id, talk_id="TALK-2", external_id="TALK-2", force=True)
+
+
+def test_connect_view_bulk_send_speaker_links_empty_selection(event, organizer_user, rf):
+    """Verify bulk_send_speaker_links reports an error when no talks are selected."""
+    request = setup_request(
+        rf.post(
+            reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug}),
+            data={"action": "bulk_send_speaker_links"},
+        )
+    )
+    request.user = organizer_user
+    request.event = event
+    request.organizer = event.organizer
+
+    with patch("veditor.views.process_talk_approved.delay") as mock_delay:
+        view = ConnectView.as_view()
+        response = view(request, organizer=event.organizer.slug, event=event.slug)
+
+    assert response.status_code == 302
+    mock_delay.assert_not_called()
+    messages_list = [str(m.message) for m in request._messages]
+    assert any("No talks selected" in m for m in messages_list)
+
+
+def test_connect_view_renders_ready_and_notified_status(event, organizer_user, rf):
+    """Verify ConnectView renders Ready for Review and Notified status badges from talk email state."""
+    from types import SimpleNamespace
+
+    from veditor.state import mark_talk_clip_ready, mark_talk_email_sent
+
+    event.settings.set("veditor_api_key", "configured-key")
+    mark_talk_clip_ready(event, "TALK-READY")
+    mark_talk_email_sent(event, "TALK-SENT", recipients=["alice@example.com"])
+
+    speakers_mgr = MagicMock()
+    speakers_mgr.exists.return_value = True
+
+    slot_ready = SimpleNamespace(
+        id=1,
+        submission_id=101,
+        submission=SimpleNamespace(code="TALK-READY", title="Ready Session", recording_url=None, do_not_record=False, speakers=speakers_mgr),
+        room=SimpleNamespace(name="Room A"),
+        start=None,
+    )
+    slot_sent = SimpleNamespace(
+        id=2,
+        submission_id=102,
+        submission=SimpleNamespace(code="TALK-SENT", title="Sent Session", recording_url=None, do_not_record=False, speakers=speakers_mgr),
+        room=SimpleNamespace(name="Room B"),
+        start=None,
+    )
+
+    request = setup_request(rf.get(reverse("plugins:veditor:connect", kwargs={"organizer": event.organizer.slug, "event": event.slug})))
+    request.user = organizer_user
+    request.event = event
+    request.organizer = event.organizer
+
+    with (
+        patch.object(ConnectView, "get_talk_slots", return_value=[slot_ready, slot_sent]),
+        patch.object(ConnectView, "get_recorded_submission_ids", return_value=set()),
+    ):
+        view = ConnectView.as_view()
+        response = view(request, organizer=event.organizer.slug, event=event.slug)
+
+    assert response.status_code == 200
+    talks = response.context_data["talks"]
+    assert talks[0].veditor_clip_ready is True
+    assert talks[0].veditor_email_sent is False
+    assert talks[1].veditor_clip_ready is True
+    assert talks[1].veditor_email_sent is True
+    assert talks[1].veditor_email_sent_at is not None
