@@ -283,3 +283,117 @@
     background-color: #ffffff;
     cursor: text;
 }
+
+.veditor-coverage-list {
+    display: grid;
+    gap: 14px;
+    margin-bottom: 20px;
+}
+
+.veditor-coverage-card {
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    padding: 14px 16px;
+}
+
+.veditor-coverage-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.veditor-coverage-progress {
+    width: 100%;
+    height: 10px;
+    margin-bottom: 10px;
+    accent-color: #2563eb;
+}
+
+.veditor-segment-list {
+    list-style: none;
+    padding-left: 0;
+    margin: 0 0 8px 0;
+}
+
+.veditor-segment-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 0;
+    border-top: 1px solid #e5e7eb;
+    font-size: 13px;
+}
+
+.veditor-segment-actions {
+    display: inline-flex;
+    gap: 6px;
+}
+
+.veditor-pending-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed #d1d5db;
+    font-size: 13px;
+}
+
+.veditor-source-fieldset {
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    background-color: #f8fafc;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+}
+
+.veditor-source-fieldset legend {
+    width: auto;
+    border-bottom: 0;
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 8px;
+    padding: 0 6px;
+}
+
+.veditor-source-tabs {
+    margin-bottom: 12px;
+}
+
+.veditor-probe-preview {
+    background: #f0f9ff;
+    border: 1px solid #bae6fd;
+    border-radius: 6px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+}
+
+.veditor-preview-line {
+    margin: 0 0 4px 0;
+    font-size: 13px;
+}
+
+.veditor-preview-warning {
+    margin: 8px 0 0 0;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+
+.veditor-advanced-details {
+    margin-bottom: 14px;
+}
+
+.veditor-advanced-details summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: #4b5563;
+    margin-bottom: 8px;
+}

@@ -177,8 +177,20 @@ class RoomRecordingAttachmentForm(forms.Form):
         ),
         help_text=_("Optional: Target a specific event day (YYYY-MM-DD) for multi-day room recordings."),
     )
+    anchor_talk = forms.ChoiceField(
+        label=_("First session in this recording"),
+        required=False,
+        widget=forms.Select(attrs={"class": "form-control"}),
+        help_text=_("If the video lacks embedded timestamps, pick the first talk captured so start time is anchored automatically."),
+    )
+    replace_recording_id = forms.CharField(required=False, widget=forms.HiddenInput())
+    preserve_cuts = forms.BooleanField(
+        label=_("Preserve speaker-approved cuts when replacing"),
+        required=False,
+        initial=True,
+    )
 
-    def __init__(self, *args: Any, event: Any = None, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, event: Any = None, talk_slots: list[Any] | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         if event is not None and hasattr(event, "rooms"):
             try:
@@ -195,6 +207,14 @@ class RoomRecordingAttachmentForm(forms.Form):
             self.fields["room"].choices = [(r.name, r.name) for r in rooms]
             if not self.fields["room"].choices:
                 self.fields["room"].choices = [("", _("No rooms found for this event"))]
+
+        anchor_choices: list[tuple[str, str]] = [("", _("Auto-detect from metadata / filename / schedule"))]
+        if talk_slots:
+            from .mappers import get_event_tz, serialize_schedule_for_ui
+
+            for item in serialize_schedule_for_ui(talk_slots, event_tz=get_event_tz(event)):
+                anchor_choices.append((item["id"], f"{item['start_hm']} - {item['title']}"))
+        self.fields["anchor_talk"].choices = anchor_choices
 
     def clean(self) -> dict[str, Any]:
         cleaned_data = super().clean()

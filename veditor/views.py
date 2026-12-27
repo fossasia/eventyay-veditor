@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 from datetime import tzinfo
@@ -14,7 +15,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import PermissionDenied
-from django.http import Http404, HttpResponseRedirect
+from django.http import Http404, HttpResponseRedirect, JsonResponse
 from django.shortcuts import redirect
 from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -34,6 +35,16 @@ from eventyay.control.permissions import EventPermissionRequiredMixin
 from .client import VEditorClient
 from .exceptions import VEditorConfigError, VEditorError
 from .forms import RoomRecordingAttachmentForm, VEditorSettingsForm
+from .mappers import (
+    build_room_coverage,
+    format_duration_short,
+    get_event_tz,
+    parse_filename_timestamp,
+    parse_utc_datetime,
+    preview_recording_coverage,
+    serialize_schedule_for_ui,
+    to_utc_isoformat,
+)
 from .operational_log import OUTCOME_FAILURE, OUTCOME_SUCCESS, log_operation
 from .tasks import process_talk_approved
 
@@ -60,6 +71,45 @@ def _is_dispatch_failed(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
     return result.get("status") == "error" or (result.get("sent_count", 0) == 0 and bool(result.get("failed")))
+
+
+def _load_saved_room_recordings(event: Any) -> list[dict[str, Any]]:
+    """Read locally cached room recording segments from event.settings."""
+    if not hasattr(event, "settings") or not hasattr(event.settings, "get"):
+        return []
+    raw = event.settings.get("veditor_room_recordings")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def _save_room_recording_record(event: Any, record: dict[str, Any], replace_id: str | None = None) -> None:
+    """Persist or update a room recording segment in event.settings.
+
+    # ponytail: local settings fallback until veditor exposes GET /events/{id}/recordings
+    """
+    if not hasattr(event, "settings") or not hasattr(event.settings, "set"):
+        return
+    existing = _load_saved_room_recordings(event)
+    rec_id = str(record.get("recording_id") or record.get("id") or "")
+    target_replace = str(replace_id) if replace_id else rec_id
+    updated: list[dict[str, Any]] = []
+    replaced = False
+    for item in existing:
+        item_id = str(item.get("recording_id") or item.get("id") or "")
+        if target_replace and item_id == target_replace:
+            updated.append(record)
+            replaced = True
+        else:
+            updated.append(item)
+    if not replaced:
+        updated.append(record)
+    event.settings.set("veditor_room_recordings", json.dumps(updated))
 
 
 class ConnectView(EventPermissionRequiredMixin, TemplateView):
@@ -225,7 +275,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
         context["speaker_review_window_days"] = saved_review_days
 
         if "room_form" not in context:
-            context["room_form"] = RoomRecordingAttachmentForm(event=event)
+            context["room_form"] = RoomRecordingAttachmentForm(event=event, talk_slots=talk_slots)
 
         rooms_list = []
         if hasattr(event, "rooms"):
@@ -233,6 +283,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                 rooms_list = list(event.rooms.all().order_by("name"))
         context["rooms"] = rooms_list
         context["rooms_count"] = len(rooms_list)
+        client = None
         try:
             client = VEditorClient(event=event)
             context["veditor_configured"] = bool(client.api_key)
@@ -240,6 +291,27 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
         except VEditorConfigError as exc:
             context["veditor_configured"] = False
             context["config_error"] = str(exc)
+
+        recordings = _load_saved_room_recordings(event)
+        if client and context.get("veditor_configured"):
+            try:
+                scoped_eid = client.get_scoped_event_id()
+                remote_recordings = client.get_room_recordings(scoped_eid)
+                if remote_recordings:
+                    by_id = {str(r.get("recording_id") or r.get("id") or ""): r for r in recordings}
+                    for remote in remote_recordings:
+                        rid = str(remote.get("recording_id") or remote.get("id") or "")
+                        if rid:
+                            by_id[rid] = {**by_id.get(rid, {}), **remote}
+                        else:
+                            recordings.append(remote)
+                    recordings = [r for k, r in by_id.items() if k] + [r for r in recordings if not (r.get("recording_id") or r.get("id"))]
+            except VEditorError:
+                pass
+
+        effective_tz = event_tz or get_event_tz(event)
+        context["room_coverage"] = build_room_coverage(talk_slots, recordings, event_tz=effective_tz)
+        context["schedule_talks"] = serialize_schedule_for_ui(talk_slots, event_tz=effective_tz)
 
         try:
             webhook_path = reverse("plugins:veditor:webhook")
@@ -388,20 +460,100 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                 )
             )
 
+        elif action == "probe_room_recording":
+            room_name = (request.POST.get("room") or "").strip()
+            video_url = (request.POST.get("video_url") or "").strip()
+            target_date = (request.POST.get("target_date") or "").strip() or None
+            anchor_id = (request.POST.get("anchor_talk") or "").strip()
+            filename = (request.POST.get("filename") or "").strip()
+            rec_start_raw = (request.POST.get("recording_start") or "").strip()
+            talk_slots = self.get_talk_slots()
+            event_tz = get_event_tz(event)
+
+            duration_seconds: float | None = None
+            raw_dur = request.POST.get("duration_seconds")
+            if raw_dur:
+                try:
+                    duration_seconds = float(raw_dur)
+                except (ValueError, TypeError):
+                    duration_seconds = None
+
+            creation_time = parse_utc_datetime(request.POST.get("creation_time"), default_tz=event_tz)
+            probe_supported = True
+            if video_url:
+                try:
+                    client = VEditorClient(event=event)
+                    probe_data = client.probe_room_recording(video_url)
+                except VEditorError as exc:
+                    return JsonResponse({"status": "error", "error": str(exc)}, status=400)
+                if probe_data is None:
+                    probe_supported = False
+                else:
+                    if probe_data.get("duration_seconds"):
+                        duration_seconds = float(probe_data["duration_seconds"])
+                    if probe_data.get("creation_time") and not creation_time:
+                        creation_time = parse_utc_datetime(probe_data["creation_time"], default_tz=event_tz)
+
+            rec_start = parse_utc_datetime(rec_start_raw, default_tz=event_tz) if rec_start_raw else None
+            if not rec_start and creation_time:
+                rec_start = creation_time
+            if not rec_start and filename:
+                rec_start = parse_filename_timestamp(filename, event_tz=event_tz)
+            if not rec_start and anchor_id:
+                for slot in talk_slots:
+                    sid = str(getattr(slot, "id", "") or getattr(getattr(slot, "submission", None), "code", "") or "")
+                    if sid == anchor_id and getattr(slot, "start", None):
+                        rec_start = parse_utc_datetime(slot.start, default_tz=event_tz)
+                        break
+
+            preview = (
+                preview_recording_coverage(
+                    talk_slots,
+                    room=room_name,
+                    rec_start=rec_start,
+                    duration_seconds=duration_seconds,
+                    target_date=target_date,
+                    event_tz=event_tz,
+                )
+                if (rec_start and duration_seconds)
+                else {"covered": [], "partial": [], "unmatched": []}
+            )
+            return JsonResponse(
+                {
+                    "status": "ok",
+                    "probe_supported": probe_supported,
+                    "duration_seconds": duration_seconds,
+                    "duration_label": format_duration_short(duration_seconds) if duration_seconds else None,
+                    "resolved_start": to_utc_isoformat(rec_start) if rec_start else None,
+                    "covered_talks": preview["covered"],
+                    "partial_talks": preview["partial"],
+                }
+            )
+
         elif action == "attach_room_recording":
-            room_form = RoomRecordingAttachmentForm(request.POST, request.FILES, event=event)
+            talk_slots = self.get_talk_slots()
+            room_form = RoomRecordingAttachmentForm(request.POST, request.FILES, event=event, talk_slots=talk_slots)
             if room_form.is_valid():
                 room_name = room_form.cleaned_data["room"]
                 video_url = room_form.cleaned_data.get("video_url") or None
                 video_file = room_form.cleaned_data.get("video_file") or None
                 recording_start = room_form.cleaned_data.get("recording_start") or None
                 target_date = room_form.cleaned_data.get("target_date") or None
+                anchor_talk = room_form.cleaned_data.get("anchor_talk") or None
+                replace_recording_id = (room_form.cleaned_data.get("replace_recording_id") or "").strip() or None
+                preserve_cuts = bool(room_form.cleaned_data.get("preserve_cuts"))
+
+                if not recording_start and anchor_talk:
+                    for slot in talk_slots:
+                        sid = str(getattr(slot, "id", "") or getattr(getattr(slot, "submission", None), "code", "") or "")
+                        if sid == anchor_talk and getattr(slot, "start", None):
+                            recording_start = to_utc_isoformat(slot.start)
+                            break
 
                 try:
                     client = VEditorClient(event=event)
 
                     # 1. Automatically ensure talks & room schedules are synchronized first!
-                    talk_slots = self.get_talk_slots()
                     try:
                         sync_res = client.sync_event(event=event)
                         target_event_id = (sync_res.get("id") if isinstance(sync_res, dict) else None) or client.get_scoped_event_id()
@@ -436,11 +588,43 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                     }
                     if target_date:
                         attach_kwargs["target_date"] = target_date
+                    if replace_recording_id:
+                        attach_kwargs["replace_recording_id"] = replace_recording_id
+                        if preserve_cuts:
+                            attach_kwargs["preserve_cuts"] = True
 
                     # 2. Attach recording via URL or uploaded file
                     res = client.attach_room_recording(**attach_kwargs)
                     attached_count = res.get("attached_count", 0) if isinstance(res, dict) else 0
                     talk_ids = res.get("talk_ids", []) if isinstance(res, dict) else []
+
+                    client_dur = None
+                    if request.POST.get("probed_duration_seconds"):
+                        try:
+                            client_dur = float(request.POST["probed_duration_seconds"])
+                        except (ValueError, TypeError):
+                            client_dur = None
+                    rec_dur = (res.get("recording_duration_seconds") if isinstance(res, dict) else None) or client_dur
+                    effective_start = recording_start
+                    if not effective_start and video_file and getattr(video_file, "name", None):
+                        parsed_fn = parse_filename_timestamp(video_file.name, event_tz=get_event_tz(event))
+                        if parsed_fn:
+                            effective_start = to_utc_isoformat(parsed_fn)
+                    fallback_id = f"local-{room_name}-{len(_load_saved_room_recordings(event)) + 1}"
+                    _save_room_recording_record(
+                        event,
+                        {
+                            "recording_id": (res.get("recording_id") if isinstance(res, dict) else None) or replace_recording_id or fallback_id,
+                            "room": room_name,
+                            "target_date": target_date,
+                            "recording_start": effective_start,
+                            "duration_seconds": rec_dur,
+                            "matched_talk_ids": talk_ids,
+                            "source_label": getattr(video_file, "name", None) or video_url or "",
+                            "status": "ready" if rec_dur else "pending_analysis",
+                        },
+                        replace_id=replace_recording_id,
+                    )
                     if talk_ids:
                         talk_ids_str = ", ".join(str(tid) for tid in talk_ids)
                         msg = _(
@@ -666,8 +850,13 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
             # VEditor immediately consumes it, exchanges it for an HttpOnly cookie, and issues
             # an HTTP 303 redirect that strips the token parameter from the browser URL,
             # mitigating exposure in browser history and logs.
-            query_params = urlencode({"event_id": str(target_event_id), "sso_token": token})
-            redirect_url = f"{client.base_url}/studio?{query_params}"
+            recording_id = (request.POST.get("recording_id") or "").strip()
+            if recording_id.isdigit():
+                query_params = urlencode({"sso_token": token})
+                redirect_url = f"{client.base_url}/studio/recordings/{recording_id}?{query_params}"
+            else:
+                query_params = urlencode({"event_id": str(target_event_id), "sso_token": token})
+                redirect_url = f"{client.base_url}/studio?{query_params}"
             log_operation("sso.launch", OUTCOME_SUCCESS, backend="veditor", event_id=event_id, user_id=user_id)
             return HttpResponseRedirect(redirect_url)
         except (VEditorError, ValueError) as exc:

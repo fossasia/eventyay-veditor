@@ -322,87 +322,213 @@
                     {% trans "Attach continuous video footage recorded for an entire room. VEditor will automatically match all scheduled talks in that room and pre-align start and end boundaries on the editor timeline." %}
                 </p>
 
+                {% if room_coverage %}
+                <div class="veditor-coverage-list" aria-label="{% trans 'Room Recording Coverage' %}">
+                    {% for cov in room_coverage %}
+                    <div class="veditor-coverage-card">
+                        <div class="veditor-coverage-header">
+                            <strong>
+                                {{ cov.room }} ({{ cov.formatted_date }}) —
+                                {% blocktrans with covered=cov.covered_count total=cov.total_count pct=cov.coverage_pct %}{{ covered }} of {{ total }} sessions covered ({{ pct }}%){% endblocktrans %}
+                            </strong>
+                            <button type="button"
+                                    class="btn btn-default btn-xs js-add-segment"
+                                    data-room="{{ cov.room }}"
+                                    data-date="{{ cov.date }}"
+                                    data-anchor-id="{% if cov.pending_talks %}{{ cov.pending_talks.0.id }}{% endif %}">
+                                <i class="fa fa-plus"></i> {% trans "Add Segment" %}
+                            </button>
+                        </div>
+                        <progress class="veditor-coverage-progress" value="{{ cov.covered_count }}" max="{{ cov.total_count }}">
+                            {{ cov.coverage_pct }}%
+                        </progress>
+                        {% if cov.segments %}
+                        <ul class="veditor-segment-list">
+                            {% for seg in cov.segments %}
+                            <li class="veditor-segment-item">
+                                <div>
+                                    <strong>{% blocktrans with idx=seg.index %}Segment {{ idx }}{% endblocktrans %}:</strong>
+                                    {% if seg.start_hm and seg.end_hm %}
+                                        <code>{{ seg.start_hm }} - {{ seg.end_hm }}</code>
+                                    {% elif seg.start_hm %}
+                                        <code>{{ seg.start_hm }}</code>
+                                    {% endif %}
+                                    {% if seg.duration_label %}({{ seg.duration_label }}){% endif %}
+                                    —
+                                    {% if seg.covered_talks %}
+                                        {% trans "Covers" %}
+                                        {% for talk in seg.covered_talks %}{{ talk.title }}{% if not forloop.last %}, {% endif %}{% endfor %}
+                                    {% else %}
+                                        <span class="text-muted">{{ seg.status|title }}</span>
+                                    {% endif %}
+                                    {% if seg.partial_talks %}
+                                        <span class="label label-warning">
+                                            {% trans "Partial" %}:
+                                            {% for talk in seg.partial_talks %}{{ talk.title }} (~{{ talk.captured_minutes }}m){% if not forloop.last %}, {% endif %}{% endfor %}
+                                        </span>
+                                    {% endif %}
+                                </div>
+                                <div class="veditor-segment-actions">
+                                    {% if seg.recording_id %}
+                                    <button type="button"
+                                            class="btn btn-default btn-xs js-replace-segment"
+                                            data-room="{{ cov.room }}"
+                                            data-date="{{ cov.date }}"
+                                            data-recording-id="{{ seg.recording_id }}"
+                                            data-start="{{ seg.start_iso|default:'' }}">
+                                        <i class="fa fa-refresh"></i> {% trans "Replace" %}
+                                    </button>
+                                    {% if seg.recording_id|stringformat:"s"|slice:":6" != "local-" %}
+                                    <button type="submit"
+                                            form="veditor-studio-segment-form"
+                                            name="recording_id"
+                                            value="{{ seg.recording_id }}"
+                                            class="btn btn-default btn-xs">
+                                        <i class="fa fa-external-link"></i> {% trans "Review in Studio" %}
+                                    </button>
+                                    {% endif %}
+                                    {% endif %}
+                                </div>
+                            </li>
+                            {% endfor %}
+                        </ul>
+                        {% endif %}
+                        {% if cov.pending_talks %}
+                        <div class="veditor-pending-row text-muted">
+                            <span>
+                                <strong>{% trans "Pending" %}:</strong>
+                                {% for talk in cov.pending_talks %}{{ talk.title }} ({{ talk.start_hm }}){% if not forloop.last %}, {% endif %}{% endfor %}
+                            </span>
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+                {% endif %}
+
                 {% if rooms_count == 0 %}
                     <div class="alert alert-warning" style="margin-bottom: 0;">
                         <i class="fa fa-exclamation-triangle"></i>
                         {% trans "No rooms are configured for this event. Configure rooms and schedule talks in Eventyay before attaching room recordings." %}
                     </div>
                 {% else %}
+                    <form method="post" action="" id="veditor-studio-segment-form" class="hidden">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="open_studio">
+                    </form>
                     <form method="post" action="" enctype="multipart/form-data" class="veditor-room-recording-form">
                         {% csrf_token %}
                         <input type="hidden" name="action" value="attach_room_recording">
+                        {{ room_form.replace_recording_id }}
+                        <input type="hidden" name="probed_duration_seconds" value="">
 
-                        <!-- Event Room Selection -->
-                        <div class="form-group {% if room_form.room.errors %}has-error{% endif %}">
-                            <label for="{{ room_form.room.id_for_label }}">{{ room_form.room.label }} <span class="text-danger">*</span></label>
-                            {{ room_form.room }}
-                            {% if room_form.room.help_text %}
-                                <span class="help-block">{{ room_form.room.help_text }}</span>
-                            {% endif %}
-                            {% for error in room_form.room.errors %}
-                                <span class="help-block text-danger">{{ error }}</span>
-                            {% endfor %}
+                        <div id="veditor-replace-banner" class="alert alert-info" hidden>
+                            <div class="pull-right">
+                                <button type="button" class="btn btn-default btn-xs" id="btn-cancel-replace">{% trans "Cancel Replace" %}</button>
+                            </div>
+                            <i class="fa fa-scissors"></i>
+                            {% trans "Replacing an existing recording segment. Speaker-approved cut markers and relative offsets will be preserved." %}
                         </div>
 
-                        <!-- Recording Media Source (URL or File) -->
-                        <div class="well veditor-subwell veditor-ingest-source-well">
-                            <h4 class="veditor-subwell-title">
-                                <i class="fa fa-video-camera text-muted"></i> {% trans "Recording Media Source" %}
-                            </h4>
-                            <p class="text-muted small" style="margin-bottom: 12px;">
-                                {% trans "Provide a direct video link (cloud storage like Google Drive/Dropbox, or direct HTTP/HTTPS stream URL) OR upload a recorded video file directly from your computer." %}
-                            </p>
-                            <div class="row">
-                                <div class="col-xs-12 col-sm-6">
-                                    <div class="form-group {% if room_form.video_url.errors %}has-error{% endif %}" style="margin-bottom: 0;">
-                                        <label for="{{ room_form.video_url.id_for_label }}">{{ room_form.video_url.label }}</label>
-                                        {{ room_form.video_url }}
-                                        {% if room_form.video_url.help_text %}
-                                            <span class="help-block" style="margin-bottom: 0;">{{ room_form.video_url.help_text }}</span>
-                                        {% endif %}
-                                        {% for error in room_form.video_url.errors %}
-                                            <span class="help-block text-danger">{{ error }}</span>
-                                        {% endfor %}
-                                    </div>
+                        <div class="row">
+                            <div class="col-xs-12 col-sm-6">
+                                <div class="form-group {% if room_form.room.errors %}has-error{% endif %}">
+                                    <label for="{{ room_form.room.id_for_label }}">{{ room_form.room.label }} <span class="text-danger">*</span></label>
+                                    {{ room_form.room }}
+                                    {% if room_form.room.help_text %}
+                                        <span class="help-block">{{ room_form.room.help_text }}</span>
+                                    {% endif %}
+                                    {% for error in room_form.room.errors %}
+                                        <span class="help-block text-danger">{{ error }}</span>
+                                    {% endfor %}
                                 </div>
-                                <div class="col-xs-12 col-sm-6">
-                                    <div class="form-group {% if room_form.video_file.errors %}has-error{% endif %}" style="margin-bottom: 0;">
-                                        <label for="{{ room_form.video_file.id_for_label }}">{{ room_form.video_file.label }}</label>
-                                        {{ room_form.video_file }}
-                                        {% if room_form.video_file.help_text %}
-                                            <span class="help-block" style="margin-bottom: 0;">{{ room_form.video_file.help_text }}</span>
-                                        {% endif %}
-                                        {% for error in room_form.video_file.errors %}
-                                            <span class="help-block text-danger">{{ error }}</span>
-                                        {% endfor %}
-                                    </div>
+                            </div>
+                            <div class="col-xs-12 col-sm-6">
+                                <div class="form-group {% if room_form.target_date.errors %}has-error{% endif %}">
+                                    <label for="{{ room_form.target_date.id_for_label }}">{{ room_form.target_date.label }}</label>
+                                    {{ room_form.target_date }}
+                                    {% if room_form.target_date.help_text %}
+                                        <span class="help-block">{{ room_form.target_date.help_text }}</span>
+                                    {% endif %}
+                                    {% for error in room_form.target_date.errors %}
+                                        <span class="help-block text-danger">{{ error }}</span>
+                                    {% endfor %}
                                 </div>
                             </div>
                         </div>
 
-                        <!-- Recording Start Time Offset -->
-                        <div class="form-group {% if room_form.recording_start.errors %}has-error{% endif %}">
-                            <label for="{{ room_form.recording_start.id_for_label }}">{{ room_form.recording_start.label }}</label>
-                            {{ room_form.recording_start }}
-                            {% if room_form.recording_start.help_text %}
-                                <span class="help-block">{{ room_form.recording_start.help_text }}</span>
+                        <div class="form-group {% if room_form.anchor_talk.errors %}has-error{% endif %}">
+                            <label for="{{ room_form.anchor_talk.id_for_label }}">{{ room_form.anchor_talk.label }}</label>
+                            {{ room_form.anchor_talk }}
+                            {% if room_form.anchor_talk.help_text %}
+                                <span class="help-block">{{ room_form.anchor_talk.help_text }}</span>
                             {% endif %}
-                            {% for error in room_form.recording_start.errors %}
+                            {% for error in room_form.anchor_talk.errors %}
                                 <span class="help-block text-danger">{{ error }}</span>
                             {% endfor %}
                         </div>
 
-                        <!-- Target Session Date (Multi-Day Room Scoping) -->
-                        <div class="form-group {% if room_form.target_date.errors %}has-error{% endif %}">
-                            <label for="{{ room_form.target_date.id_for_label }}">{{ room_form.target_date.label }}</label>
-                            {{ room_form.target_date }}
-                            {% if room_form.target_date.help_text %}
-                                <span class="help-block">{{ room_form.target_date.help_text }}</span>
-                            {% endif %}
-                            {% for error in room_form.target_date.errors %}
-                                <span class="help-block text-danger">{{ error }}</span>
-                            {% endfor %}
-                        </div>
+                        <fieldset class="veditor-source-fieldset">
+                            <legend>{% trans "Recording Media Source" %}</legend>
+                            <div class="btn-group veditor-source-tabs" role="group" aria-label="{% trans 'Recording source type' %}">
+                                <button type="button" class="btn btn-primary btn-sm js-source-mode" data-mode="url" aria-pressed="true">
+                                    <i class="fa fa-link"></i> {% trans "Video URL" %}
+                                </button>
+                                <button type="button" class="btn btn-default btn-sm js-source-mode" data-mode="file" aria-pressed="false">
+                                    <i class="fa fa-upload"></i> {% trans "Upload File" %}
+                                </button>
+                            </div>
+
+                            <div id="veditor-source-url-panel" class="form-group {% if room_form.video_url.errors %}has-error{% endif %}">
+                                <label for="{{ room_form.video_url.id_for_label }}">{{ room_form.video_url.label }}</label>
+                                <div class="input-group">
+                                    {{ room_form.video_url }}
+                                    <span class="input-group-btn">
+                                        <button type="button" class="btn btn-default" id="btn-probe-video-url">
+                                            <i class="fa fa-search"></i> {% trans "Preview" %}
+                                        </button>
+                                    </span>
+                                </div>
+                                {% if room_form.video_url.help_text %}
+                                    <span class="help-block">{{ room_form.video_url.help_text }}</span>
+                                {% endif %}
+                                {% for error in room_form.video_url.errors %}
+                                    <span class="help-block text-danger">{{ error }}</span>
+                                {% endfor %}
+                            </div>
+
+                            <div id="veditor-source-file-panel" class="form-group {% if room_form.video_file.errors %}has-error{% endif %}" hidden>
+                                <label for="{{ room_form.video_file.id_for_label }}">{{ room_form.video_file.label }}</label>
+                                {{ room_form.video_file }}
+                                {% if room_form.video_file.help_text %}
+                                    <span class="help-block">{{ room_form.video_file.help_text }}</span>
+                                {% endif %}
+                                {% for error in room_form.video_file.errors %}
+                                    <span class="help-block text-danger">{{ error }}</span>
+                                {% endfor %}
+                            </div>
+                        </fieldset>
+
+                        <div id="veditor-probe-preview" class="veditor-probe-preview" role="status" aria-live="polite" hidden></div>
+
+                        <details class="veditor-advanced-details">
+                            <summary>{% trans "Advanced: Exact recording start timestamp & cut preservation" %}</summary>
+                            <div class="form-group {% if room_form.recording_start.errors %}has-error{% endif %}">
+                                <label for="{{ room_form.recording_start.id_for_label }}">{{ room_form.recording_start.label }}</label>
+                                {{ room_form.recording_start }}
+                                {% if room_form.recording_start.help_text %}
+                                    <span class="help-block">{{ room_form.recording_start.help_text }}</span>
+                                {% endif %}
+                                {% for error in room_form.recording_start.errors %}
+                                    <span class="help-block text-danger">{{ error }}</span>
+                                {% endfor %}
+                            </div>
+                            <div class="checkbox">
+                                <label>
+                                    {{ room_form.preserve_cuts }} {{ room_form.preserve_cuts.label }}
+                                </label>
+                            </div>
+                        </details>
 
                         {% if room_form.non_field_errors %}
                             <div class="alert alert-danger">
@@ -413,7 +539,7 @@
                         {% endif %}
 
                         <button type="submit" class="btn btn-primary" id="btn-attach-room-recording">
-                            <i class="fa fa-paperclip"></i> {% trans "Attach Recording to Room Talks" %}
+                            <i class="fa fa-paperclip"></i> {% trans "Attach Recording Segment" %}
                         </button>
                     </form>
                 {% endif %}
@@ -496,4 +622,6 @@
     </div>
 </div>
 {% endif %}
+{{ schedule_talks|json_script:"veditor-schedule-data" }}
+<script defer src="{% static 'veditor/js/connect.js' %}"></script>
 {% endblock %}

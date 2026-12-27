@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, tzinfo
+import re
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -260,3 +261,276 @@ def serialize_talks(talk_slots: list[Any], event_id: str | None = None) -> list[
             seen.add(key)
             serialized.append(data)
     return serialized
+
+
+_OBS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[_ T](\d{2})-(\d{2})-(\d{2})")
+_ZOOM_RE = re.compile(r"GMT(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})")
+_ATEM_RE = re.compile(r"(?:^|[_\-/])(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})?(?:\D|$)")
+
+
+def get_event_tz(event: Any) -> tzinfo:
+    """Resolve an event's timezone to a tzinfo instance, defaulting to UTC."""
+    tz_val = event.get("timezone") if isinstance(event, dict) else getattr(event, "timezone", None)
+    if isinstance(tz_val, tzinfo):
+        return tz_val
+    if isinstance(tz_val, str) and tz_val.strip():
+        try:
+            return ZoneInfo(tz_val.strip())
+        except Exception:
+            pass
+    return UTC
+
+
+def parse_utc_datetime(val: Any, default_tz: tzinfo = UTC) -> datetime | None:
+    """Parse a datetime or ISO-8601 string and normalize to UTC."""
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        dt = val
+    elif isinstance(val, str):
+        clean = val.strip()
+        if not clean:
+            return None
+        try:
+            dt = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=default_tz)
+    return dt.astimezone(UTC)
+
+
+def parse_filename_timestamp(filename: str | None, event_tz: tzinfo = UTC) -> datetime | None:
+    """Extract a recording start timestamp from OBS, Zoom, or ATEM filenames."""
+    if not filename:
+        return None
+    if match := _ZOOM_RE.search(filename):
+        y, mo, d, h, mi, s = (int(g) for g in match.groups())
+        try:
+            return datetime(y, mo, d, h, mi, s, tzinfo=UTC)
+        except ValueError:
+            return None
+    if match := _OBS_RE.search(filename):
+        y, mo, d, h, mi, s = (int(g) for g in match.groups())
+        try:
+            return datetime(y, mo, d, h, mi, s, tzinfo=event_tz).astimezone(UTC)
+        except ValueError:
+            return None
+    if match := _ATEM_RE.search(filename):
+        y, mo, d, h, mi = (int(g) for g in match.groups()[:5])
+        s = int(match.group(6) or 0)
+        try:
+            return datetime(y, mo, d, h, mi, s, tzinfo=event_tz).astimezone(UTC)
+        except ValueError:
+            return None
+    return None
+
+
+def format_duration_short(seconds: float | int | None) -> str:
+    """Format seconds into a compact human string like '2h 15m'."""
+    if seconds is None or seconds <= 0:
+        return "0m"
+    total_mins = round(float(seconds) / 60)
+    hours, mins = divmod(total_mins, 60)
+    if hours and mins:
+        return f"{hours}h {mins}m"
+    if hours:
+        return f"{hours}h"
+    return f"{max(1, mins)}m"
+
+
+def _extract_slot_meta(slot: Any, event_tz: tzinfo) -> dict[str, Any] | None:
+    """Normalize a TalkSlot (or serialized dict) for coverage and UI helpers."""
+    data = serialize_talk(slot) if not isinstance(slot, dict) or "external_id" not in slot else slot
+    room = (data.get("room") or "").strip()
+    start_utc = parse_utc_datetime(data.get("start"))
+    end_utc = parse_utc_datetime(data.get("end"))
+    if not room or not start_utc or not end_utc or end_utc <= start_utc:
+        return None
+    local_start = start_utc.astimezone(event_tz)
+    local_end = end_utc.astimezone(event_tz)
+    slot_id = slot.get("id") if isinstance(slot, dict) else getattr(slot, "id", None)
+    code = str(data.get("external_id") or slot_id or "")
+    return {
+        "id": str(slot_id) if slot_id is not None else code,
+        "code": code,
+        "title": data.get("title") or code,
+        "room": room,
+        "date": local_start.date().isoformat(),
+        "start_utc": start_utc,
+        "end_utc": end_utc,
+        "start_iso": to_utc_isoformat(start_utc),
+        "end_iso": to_utc_isoformat(end_utc),
+        "start_hm": local_start.strftime("%H:%M"),
+        "end_hm": local_end.strftime("%H:%M"),
+    }
+
+
+def preview_recording_coverage(
+    talk_slots: list[Any],
+    room: str,
+    rec_start: datetime,
+    duration_seconds: float,
+    target_date: str | None = None,
+    event_tz: tzinfo = UTC,
+) -> dict[str, list[dict[str, Any]]]:
+    """Match a recording window [rec_start, rec_start + duration] against room talks."""
+    start_utc = parse_utc_datetime(rec_start, default_tz=event_tz)
+    if not start_utc or duration_seconds <= 0 or not room:
+        return {"covered": [], "partial": [], "unmatched": []}
+
+    end_utc = start_utc + timedelta(seconds=float(duration_seconds))
+    room_clean = room.strip()
+    covered: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+
+    for slot in talk_slots:
+        meta = _extract_slot_meta(slot, event_tz)
+        if not meta or meta["room"] != room_clean:
+            continue
+        if target_date and meta["date"] != target_date:
+            continue
+
+        talk_dur = (meta["end_utc"] - meta["start_utc"]).total_seconds()
+        overlap = max(0.0, (min(meta["end_utc"], end_utc) - max(meta["start_utc"], start_utc)).total_seconds())
+        ratio = overlap / talk_dur if talk_dur > 0 else 0.0
+        entry = {
+            "id": meta["id"],
+            "code": meta["code"],
+            "title": meta["title"],
+            "start_hm": meta["start_hm"],
+            "end_hm": meta["end_hm"],
+            "overlap_ratio": round(ratio, 3),
+            "captured_minutes": max(1, round(overlap / 60)) if overlap > 0 else 0,
+        }
+        if ratio >= 0.70:
+            covered.append(entry)
+        elif ratio >= 0.20:
+            partial.append(entry)
+        else:
+            unmatched.append(entry)
+
+    return {"covered": covered, "partial": partial, "unmatched": unmatched}
+
+
+def build_room_coverage(
+    talk_slots: list[Any],
+    recordings: list[dict[str, Any]],
+    event_tz: tzinfo = UTC,
+) -> list[dict[str, Any]]:
+    """Build per-(room, day) coverage trackers combining talks and recording segments."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for slot in talk_slots:
+        meta = _extract_slot_meta(slot, event_tz)
+        if meta:
+            groups.setdefault((meta["room"], meta["date"]), []).append(meta)
+
+    trackers: list[dict[str, Any]] = []
+    for (room, day_iso), day_talks in sorted(groups.items(), key=lambda item: (item[0][1], item[0][0].lower())):
+        day_talks.sort(key=lambda t: t["start_utc"])
+        talk_by_code = {t["code"]: t for t in day_talks}
+        talk_by_id = {t["id"]: t for t in day_talks}
+        covered_codes: set[str] = set()
+        segments: list[dict[str, Any]] = []
+
+        for rec in recordings:
+            if (rec.get("room") or "").strip() != room:
+                continue
+            rec_start = parse_utc_datetime(rec.get("recording_start"), default_tz=event_tz)
+            rec_date = to_iso_date(rec.get("target_date")) or (rec_start.astimezone(event_tz).date().isoformat() if rec_start else None)
+            if rec_date and rec_date != day_iso:
+                continue
+
+            dur = rec.get("duration_seconds") or rec.get("recording_duration_seconds")
+            seg_covered: list[dict[str, Any]] = []
+            seg_partial: list[dict[str, Any]] = []
+            if rec_start and dur:
+                preview = preview_recording_coverage(
+                    talk_slots,
+                    room=room,
+                    rec_start=rec_start,
+                    duration_seconds=float(dur),
+                    target_date=day_iso,
+                    event_tz=event_tz,
+                )
+                seg_covered = preview["covered"]
+                seg_partial = preview["partial"]
+            else:
+                for raw_tid in rec.get("matched_talk_ids") or rec.get("talk_ids") or []:
+                    key = str(raw_tid)
+                    matched = talk_by_code.get(key) or talk_by_id.get(key)
+                    if matched:
+                        seg_covered.append({"id": matched["id"], "code": matched["code"], "title": matched["title"], "start_hm": matched["start_hm"]})
+
+            for item in seg_covered:
+                covered_codes.add(item["code"])
+
+            end_hm = None
+            if rec_start and dur:
+                end_hm = (rec_start + timedelta(seconds=float(dur))).astimezone(event_tz).strftime("%H:%M")
+
+            segments.append(
+                {
+                    "index": len(segments) + 1,
+                    "recording_id": rec.get("recording_id") or rec.get("id"),
+                    "start_iso": to_utc_isoformat(rec_start) if rec_start else None,
+                    "start_hm": rec_start.astimezone(event_tz).strftime("%H:%M") if rec_start else None,
+                    "end_hm": end_hm,
+                    "duration_label": format_duration_short(dur) if dur else None,
+                    "status": rec.get("status") or "ready",
+                    "source_label": rec.get("source_label") or rec.get("source_url") or "",
+                    "covered_talks": seg_covered,
+                    "partial_talks": seg_partial,
+                }
+            )
+
+        pending_talks = [
+            {"id": t["id"], "code": t["code"], "title": t["title"], "start_hm": t["start_hm"], "end_hm": t["end_hm"], "start_iso": t["start_iso"]}
+            for t in day_talks
+            if t["code"] not in covered_codes
+        ]
+        total_count = len(day_talks)
+        covered_count = len(covered_codes)
+        pct = round((covered_count / total_count) * 100) if total_count else 0
+        day_obj = date.fromisoformat(day_iso)
+
+        trackers.append(
+            {
+                "room": room,
+                "date": day_iso,
+                "formatted_date": f"{day_obj.strftime('%b')} {day_obj.day}",
+                "total_count": total_count,
+                "covered_count": covered_count,
+                "coverage_pct": pct,
+                "segments": segments,
+                "pending_talks": pending_talks,
+            }
+        )
+
+    return trackers
+
+
+def serialize_schedule_for_ui(talk_slots: list[Any], event_tz: tzinfo = UTC) -> list[dict[str, Any]]:
+    """Serialize scheduled talks into minimal JSON items for client-side anchor & preview UX."""
+    items = []
+    for slot in talk_slots:
+        meta = _extract_slot_meta(slot, event_tz)
+        if meta:
+            items.append(
+                {
+                    "id": meta["id"],
+                    "code": meta["code"],
+                    "title": meta["title"],
+                    "room": meta["room"],
+                    "date": meta["date"],
+                    "start_iso": meta["start_iso"],
+                    "end_iso": meta["end_iso"],
+                    "start_hm": meta["start_hm"],
+                    "end_hm": meta["end_hm"],
+                }
+            )
+    items.sort(key=lambda item: item["start_iso"] or "")
+    return items
