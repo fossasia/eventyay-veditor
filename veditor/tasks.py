@@ -332,24 +332,24 @@ def process_talk_approved(
                 failed_recipients.append({"email": speaker_email, "error": str(exc)})
                 continue
 
-            magic_link = f"{client.base_url}/studio/talks/{resolved_talk_id}?sso_token={token}"
-
-            context = {
-                "event": event_obj,
-                "submission": submission,
-                "talk_title": submission.title,
-                "speaker": speaker,
-                "speaker_name": display_name,
-                "magic_link": magic_link,
-            }
-
-            subject = f"[{event_obj.name}] Video Review Ready: {submission.title}"
-            if len(subject) > 200:
-                subject = subject[:197] + "..."
-            body_text = render_to_string("veditor/mail/speaker_review.txt", context)
-
             # Dispatch using native Eventyay QueuedMail when available, else fallback to EmailMultiAlternatives
             try:
+                magic_link = f"{client.base_url}/studio/talks/{resolved_talk_id}?sso_token={token}"
+
+                context = {
+                    "event": event_obj,
+                    "submission": submission,
+                    "talk_title": submission.title,
+                    "speaker": speaker,
+                    "speaker_name": display_name,
+                    "magic_link": magic_link,
+                }
+
+                subject = f"[{event_obj.name}] Video Review Ready: {submission.title}"
+                if len(subject) > 200:
+                    subject = subject[:197] + "..."
+                body_text = render_to_string("veditor/mail/speaker_review.txt", context)
+
                 if QueuedMail is not None:
                     recipient_locale = str(getattr(speaker, "locale", None) or getattr(event_obj, "locale", None) or "en")[:32]
                     mail_obj = QueuedMail.objects.create(
