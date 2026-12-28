@@ -234,6 +234,7 @@ def test_integration_scenario_b_talk_approved_email_dispatch(mock_veditor, integ
     """Verify talk.approved webhook: validates HMAC, executes eager Celery inline, and delivers speaker review mail."""
     cache.clear()
     mail.outbox.clear()
+    integrated_event.settings.set("speaker_email_mode", "automatic")
     rf = RequestFactory()
 
     submission = integrated_talk.submission
@@ -379,6 +380,7 @@ def test_integration_scenario_e_multi_speaker_distinct_magic_links(mock_veditor,
     """Verify multi-speaker talks: each co-speaker receives individual magic link with their own SSO token."""
     cache.clear()
     mail.outbox.clear()
+    integrated_event.settings.set("speaker_email_mode", "automatic")
     rf = RequestFactory()
 
     submission = integrated_talk.submission
@@ -641,3 +643,60 @@ def test_dashboard_shows_waiting_for_recording_when_unrecorded(integrated_event,
     content = _render_connect_view(integrated_event)
     assert "Waiting for Recording" in content
     assert not PUBLISHED_BADGE_PATTERN.search(content)
+
+
+@override_settings(CELERY_TASK_ALWAYS_EAGER=True, CELERY_TASK_EAGER_PROPAGATES=True)
+def test_integration_manual_email_mode_defers_and_allows_manual_send(mock_veditor, integrated_event, integrated_talk):
+    """Verify default manual mode marks clip ready on webhook without emailing, then allows manual dispatch."""
+    from veditor.state import get_talk_email_state
+    from veditor.tasks import process_talk_approved
+
+    cache.clear()
+    mail.outbox.clear()
+    rf = RequestFactory()
+    submission = integrated_talk.submission
+
+    payload = {
+        "event": "talk.bounds_pending",
+        "talk_id": 55,
+        "event_id": integrated_event.id,
+        "external_id": submission.code,
+        "timestamp": time.time(),
+    }
+
+    response = mock_veditor.emit_webhook(
+        rf,
+        event="talk.bounds_pending",
+        payload_data=payload,
+        use_request_factory=True,
+    )
+    assert response.status_code == 200
+    assert len(mail.outbox) == 0
+
+    integrated_event.settings.flush()
+    state = get_talk_email_state(integrated_event, submission.code)
+    assert state["clip_ready"] is True
+    assert not state.get("email_sent")
+
+    ready_html = _render_connect_view(integrated_event)
+    assert "Ready for Review" in ready_html
+    assert "Send Review Links to Selected" in ready_html
+
+    result = process_talk_approved(
+        event_id=integrated_event.id,
+        talk_id=55,
+        external_id=submission.code,
+        manual=True,
+    )
+    assert result["status"] == "success"
+    assert result["sent_count"] == 1
+    assert len(mail.outbox) == 1
+
+    integrated_event.settings.flush()
+    updated_state = get_talk_email_state(integrated_event, submission.code)
+    assert updated_state["email_sent"] is True
+    assert "email_sent_at" in updated_state
+
+    sent_html = _render_connect_view(integrated_event)
+    assert "Notified" in sent_html
+    assert "Resend Review Link" in sent_html

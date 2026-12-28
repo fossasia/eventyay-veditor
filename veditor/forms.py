@@ -7,6 +7,13 @@ from typing import Any
 from django import forms
 from django.utils.translation import gettext_lazy as _
 
+EMAIL_SENDING_MODE_MANUAL = "manual"
+EMAIL_SENDING_MODE_AUTOMATIC = "automatic"
+EMAIL_SENDING_MODE_CHOICES = [
+    (EMAIL_SENDING_MODE_MANUAL, _("Manual (Review & send emails manually)")),
+    (EMAIL_SENDING_MODE_AUTOMATIC, _("Automatic (Send automatically when clip is ready)")),
+]
+
 
 class VEditorSettingsForm(forms.Form):
     """Form to configure per-event VEditor connection credentials."""
@@ -51,6 +58,16 @@ class VEditorSettingsForm(forms.Form):
         ),
         help_text=_("Optional: Number of days (1–90) speaker review magic links remain valid before expiring. Defaults to 7 days."),
     )
+    speaker_email_mode = forms.ChoiceField(
+        label=_("Speaker Review Email Sending"),
+        choices=EMAIL_SENDING_MODE_CHOICES,
+        required=False,
+        initial=EMAIL_SENDING_MODE_MANUAL,
+        widget=forms.Select(attrs={"class": "form-control"}),
+        help_text=_(
+            "Choose whether speaker review magic-link emails are sent automatically when clips become ready, or manually by organizers from the dashboard."
+        ),
+    )
 
     def __init__(
         self,
@@ -86,6 +103,12 @@ class VEditorSettingsForm(forms.Form):
         if val is None:
             return None
         return int(val)
+
+    def clean_speaker_email_mode(self) -> str:
+        val = (self.cleaned_data.get("speaker_email_mode") or "").strip().lower()
+        if val == EMAIL_SENDING_MODE_AUTOMATIC:
+            return EMAIL_SENDING_MODE_AUTOMATIC
+        return EMAIL_SENDING_MODE_MANUAL
 
     def clean_veditor_api_base_url(self) -> str:
         """Validate base URL scheme and optional origin allowlist if provided."""
