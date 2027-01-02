@@ -507,25 +507,13 @@ class VEditorClient:
         source_path: str | None = None,
         recording_start: str | datetime | None = None,
         target_date: str | date | datetime | None = None,
+        stage_only: bool = False,
+        replace_recording_id: int | str | None = None,
+        preserve_cuts: bool = False,
     ) -> dict[str, Any]:
-        """Attach a continuous room recording to all scheduled sessions in that room.
+        """Attach a continuous room recording to scheduled sessions in that room.
 
         Calls POST /talks/room/attach-recording on the VEditor server.
-        Matches talks in the specified room whose schedule falls within the
-        recording duration.
-
-        Args:
-            room: Name of the room as configured in the schedule.
-            event_id: Target event ID in VEditor. If None, auto-resolved via get_scoped_event_id().
-            video_url: Direct video URL or cloud storage link (Dropbox, Google Drive, Nextcloud, direct HTTP/HTTPS stream).
-            video_file: File-like object or tuple suitable for requests multipart upload.
-            relative_key: Optional path to recording file relative to VEditor's ingest roots.
-            source_path: Optional shared storage path to recording file accessible by VEditor.
-            recording_start: Optional ISO-8601 string or datetime of when recording began.
-            target_date: Optional scheduled date (YYYY-MM-DD or date object) to scope recording to a specific day.
-
-        Returns:
-            Dict containing status, attached_count, room, event_id, talk_ids.
         """
         if not room or not str(room).strip():
             raise ValueError("Room name is required to attach room recording.")
@@ -581,6 +569,12 @@ class VEditorClient:
                 data["recording_start"] = rec_start_val
             if target_date_val:
                 data["target_date"] = target_date_val
+            if stage_only:
+                data["stage_only"] = "true"
+            if replace_recording_id is not None:
+                data["replace_recording_id"] = str(replace_recording_id)
+            if preserve_cuts:
+                data["preserve_cuts"] = "true"
             files = {"file": video_file}
             return self._request("POST", "/talks/room/attach-recording", data=data, files=files)
 
@@ -608,4 +602,58 @@ class VEditorClient:
         if target_date_val:
             payload["target_date"] = target_date_val
 
+        if stage_only:
+            payload["stage_only"] = True
+
+        if replace_recording_id is not None:
+            payload["replace_recording_id"] = replace_recording_id
+
+        if preserve_cuts:
+            payload["preserve_cuts"] = True
+
         return self._request("POST", "/talks/room/attach-recording", json=payload)
+
+    def probe_room_recording(self, video_url: str) -> dict[str, Any] | None:
+        """Probe remote video metadata via VEditor without downloading the full file.
+
+        Returns None when the VEditor server does not expose the probe endpoint.
+        """
+        clean_url = str(video_url).strip()
+        if not clean_url:
+            raise ValueError("video_url is required to probe recording metadata.")
+        try:
+            res = self._request("POST", "/talks/room/probe", json={"video_url": clean_url})
+        except VEditorError as exc:
+            if exc.status_code in (404, 405, 501):
+                return None
+            raise
+        return res if isinstance(res, dict) else None
+
+    def get_room_recordings(
+        self,
+        event_id: int | str,
+        room: str | None = None,
+        target_date: str | date | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch attached room recording segments for an event from VEditor.
+
+        Returns None when the VEditor server does not expose the recordings endpoint.
+        """
+        params: dict[str, str] = {}
+        if room:
+            params["room"] = str(room).strip()
+        if target_date is not None:
+            params["target_date"] = target_date.isoformat() if isinstance(target_date, date) else str(target_date).strip()
+
+        try:
+            res = self._request("GET", f"/events/{event_id}/recordings", params=params or None)
+        except VEditorError as exc:
+            if exc.status_code in (404, 405, 501):
+                return None
+            raise
+
+        if isinstance(res, list):
+            return [item for item in res if isinstance(item, dict)]
+        if isinstance(res, dict) and isinstance(res.get("recordings"), list):
+            return [item for item in res["recordings"] if isinstance(item, dict)]
+        return []
