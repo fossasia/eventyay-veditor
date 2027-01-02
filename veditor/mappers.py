@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -342,21 +343,39 @@ def format_duration_short(seconds: float | int | None) -> str:
 
 
 def _extract_slot_meta(slot: Any, event_tz: tzinfo) -> dict[str, Any] | None:
-    """Normalize a TalkSlot (or serialized dict) for coverage and UI helpers."""
-    data = serialize_talk(slot) if not isinstance(slot, dict) or "external_id" not in slot else slot
-    room = (data.get("room") or "").strip()
-    start_utc = parse_utc_datetime(data.get("start"))
-    end_utc = parse_utc_datetime(data.get("end"))
+    """Normalize a TalkSlot (or serialized dict) for coverage and UI helpers without speaker queries."""
+    if isinstance(slot, dict):
+        room = (slot.get("room") or "").strip()
+        start_utc = parse_utc_datetime(slot.get("start"), default_tz=event_tz)
+        end_utc = parse_utc_datetime(slot.get("end"), default_tz=event_tz)
+        slot_id = slot.get("id")
+        code = str(slot.get("external_id") or slot.get("code") or slot_id or "")
+        title = str(slot.get("title") or code)
+    else:
+        room_obj = getattr(slot, "room", None)
+        room = (getattr(room_obj, "name", str(room_obj)) if room_obj is not None else "").strip()
+        start_utc = parse_utc_datetime(getattr(slot, "start", None), default_tz=event_tz)
+        end_utc = parse_utc_datetime(getattr(slot, "end", None), default_tz=event_tz)
+        slot_id = getattr(slot, "id", None)
+        sub = getattr(slot, "submission", None)
+        if isinstance(sub, dict):
+            code = str(sub.get("code") or sub.get("id") or slot_id or "")
+            title = str(sub.get("title") or getattr(slot, "description", "") or code)
+        elif sub is not None:
+            code = str(getattr(sub, "code", None) or getattr(sub, "id", None) or slot_id or "")
+            title = str(getattr(sub, "title", None) or getattr(slot, "description", None) or code)
+        else:
+            code = str(slot_id or "")
+            title = str(getattr(slot, "description", None) or code)
+
     if not room or not start_utc or not end_utc or end_utc <= start_utc:
         return None
     local_start = start_utc.astimezone(event_tz)
     local_end = end_utc.astimezone(event_tz)
-    slot_id = slot.get("id") if isinstance(slot, dict) else getattr(slot, "id", None)
-    code = str(data.get("external_id") or slot_id or "")
     return {
         "id": str(slot_id) if slot_id is not None else code,
         "code": code,
-        "title": data.get("title") or code,
+        "title": title,
         "room": room,
         "date": local_start.date().isoformat(),
         "start_utc": start_utc,
@@ -378,10 +397,14 @@ def preview_recording_coverage(
 ) -> dict[str, list[dict[str, Any]]]:
     """Match a recording window [rec_start, rec_start + duration] against room talks."""
     start_utc = parse_utc_datetime(rec_start, default_tz=event_tz)
-    if not start_utc or duration_seconds <= 0 or not room:
+    try:
+        dur_val = float(duration_seconds)
+    except (ValueError, TypeError):
+        dur_val = 0.0
+    if not start_utc or not math.isfinite(dur_val) or dur_val <= 0 or not room:
         return {"covered": [], "partial": [], "unmatched": []}
 
-    end_utc = start_utc + timedelta(seconds=float(duration_seconds))
+    end_utc = start_utc + timedelta(seconds=dur_val)
     room_clean = room.strip()
     covered: list[dict[str, Any]] = []
     partial: list[dict[str, Any]] = []
@@ -433,18 +456,36 @@ def build_room_coverage(
         day_talks.sort(key=lambda t: t["start_utc"])
         talk_by_code = {t["code"]: t for t in day_talks}
         talk_by_id = {t["id"]: t for t in day_talks}
-        covered_codes: set[str] = set()
+        covered_ids: set[str] = set()
         segments: list[dict[str, Any]] = []
+        day_obj = date.fromisoformat(day_iso)
+        day_start_utc = datetime.combine(day_obj, time.min, tzinfo=event_tz).astimezone(UTC)
+        day_end_utc = datetime.combine(day_obj + timedelta(days=1), time.min, tzinfo=event_tz).astimezone(UTC)
 
         for rec in recordings:
             if (rec.get("room") or "").strip() != room:
                 continue
             rec_start = parse_utc_datetime(rec.get("recording_start"), default_tz=event_tz)
-            rec_date = to_iso_date(rec.get("target_date")) or (rec_start.astimezone(event_tz).date().isoformat() if rec_start else None)
-            if rec_date and rec_date != day_iso:
-                continue
+            raw_dur = rec.get("duration_seconds") or rec.get("recording_duration_seconds")
+            try:
+                dur = float(raw_dur) if raw_dur is not None else None
+            except (ValueError, TypeError):
+                dur = None
+            if dur is not None and (not math.isfinite(dur) or dur <= 0):
+                dur = None
 
-            dur = rec.get("duration_seconds") or rec.get("recording_duration_seconds")
+            explicit_date = to_iso_date(rec.get("target_date"))
+            if explicit_date:
+                if explicit_date != day_iso:
+                    continue
+            elif rec_start and dur:
+                rec_end = rec_start + timedelta(seconds=dur)
+                if rec_end <= day_start_utc or rec_start >= day_end_utc:
+                    continue
+            elif rec_start:
+                if rec_start.astimezone(event_tz).date().isoformat() != day_iso:
+                    continue
+
             seg_covered: list[dict[str, Any]] = []
             seg_partial: list[dict[str, Any]] = []
             if rec_start and dur:
@@ -452,7 +493,7 @@ def build_room_coverage(
                     talk_slots,
                     room=room,
                     rec_start=rec_start,
-                    duration_seconds=float(dur),
+                    duration_seconds=dur,
                     target_date=day_iso,
                     event_tz=event_tz,
                 )
@@ -461,16 +502,16 @@ def build_room_coverage(
             else:
                 for raw_tid in rec.get("matched_talk_ids") or rec.get("talk_ids") or []:
                     key = str(raw_tid)
-                    matched = talk_by_code.get(key) or talk_by_id.get(key)
+                    matched = talk_by_id.get(key) or talk_by_code.get(key)
                     if matched:
                         seg_covered.append({"id": matched["id"], "code": matched["code"], "title": matched["title"], "start_hm": matched["start_hm"]})
 
             for item in seg_covered:
-                covered_codes.add(item["code"])
+                covered_ids.add(str(item.get("id") or item["code"]))
 
             end_hm = None
             if rec_start and dur:
-                end_hm = (rec_start + timedelta(seconds=float(dur))).astimezone(event_tz).strftime("%H:%M")
+                end_hm = (rec_start + timedelta(seconds=dur)).astimezone(event_tz).strftime("%H:%M")
 
             segments.append(
                 {
@@ -490,12 +531,11 @@ def build_room_coverage(
         pending_talks = [
             {"id": t["id"], "code": t["code"], "title": t["title"], "start_hm": t["start_hm"], "end_hm": t["end_hm"], "start_iso": t["start_iso"]}
             for t in day_talks
-            if t["code"] not in covered_codes
+            if t["id"] not in covered_ids
         ]
         total_count = len(day_talks)
-        covered_count = len(covered_codes)
+        covered_count = sum(1 for t in day_talks if t["id"] in covered_ids)
         pct = round((covered_count / total_count) * 100) if total_count else 0
-        day_obj = date.fromisoformat(day_iso)
 
         trackers.append(
             {

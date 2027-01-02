@@ -421,13 +421,14 @@
                         <input type="hidden" name="action" value="attach_room_recording">
                         {{ room_form.replace_recording_id }}
                         <input type="hidden" name="probed_duration_seconds" value="">
+                        <input type="hidden" name="probed_creation_time" value="">
 
                         <div id="veditor-replace-banner" class="alert alert-info" hidden>
                             <div class="pull-right">
                                 <button type="button" class="btn btn-default btn-xs" id="btn-cancel-replace">{% trans "Cancel Replace" %}</button>
                             </div>
                             <i class="fa fa-scissors"></i>
-                            {% trans "Replacing an existing recording segment. Speaker-approved cut markers and relative offsets will be preserved." %}
+                            {% trans "Replacing an existing recording segment. Segment tracking updates locally; server-side cut-marker preservation requires VEditor server support." %}
                         </div>
 
                         <div class="row">
@@ -527,6 +528,9 @@
                                 <label>
                                     {{ room_form.preserve_cuts }} {{ room_form.preserve_cuts.label }}
                                 </label>
+                                {% if room_form.preserve_cuts.help_text %}
+                                    <span class="help-block">{{ room_form.preserve_cuts.help_text }}</span>
+                                {% endif %}
                             </div>
                         </details>
 

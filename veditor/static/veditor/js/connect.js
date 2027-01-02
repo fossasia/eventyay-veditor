@@ -20,6 +20,7 @@
     var fileInput = form.querySelector("[name='video_file']");
     var replaceIdInput = form.querySelector("[name='replace_recording_id']");
     var probedDurInput = form.querySelector("[name='probed_duration_seconds']");
+    var probedCreationTimeInput = form.querySelector("[name='probed_creation_time']");
     var csrfInput = form.querySelector("[name='csrfmiddlewaretoken']");
 
     var previewBox = document.getElementById("veditor-probe-preview");
@@ -31,6 +32,9 @@
     var probeUrlBtn = document.getElementById("btn-probe-video-url");
 
     var currentDuration = null;
+    var probeGeneration = 0;
+    var preReplaceStart = null;
+    var startWasSetByReplace = false;
     var activeMode = fileInput && fileInput.files && fileInput.files.length ? "file" : "url";
 
     function setSourceMode(mode) {
@@ -95,8 +99,10 @@
     }
 
     function clearPreview() {
+        probeGeneration += 1;
         currentDuration = null;
         if (probedDurInput) probedDurInput.value = "";
+        if (probedCreationTimeInput) probedCreationTimeInput.value = "";
         if (previewBox) {
             previewBox.hidden = true;
             previewBox.innerHTML = "";
@@ -129,6 +135,7 @@
 
         currentDuration = data.duration_seconds;
         if (probedDurInput) probedDurInput.value = String(data.duration_seconds);
+        if (probedCreationTimeInput) probedCreationTimeInput.value = data.detected_creation_time || "";
         previewBox.hidden = false;
 
         var durLine = document.createElement("p");
@@ -162,6 +169,7 @@
 
     function requestProbePreview(extra) {
         if (!csrfInput) return;
+        var gen = ++probeGeneration;
         var body = new FormData();
         body.append("csrfmiddlewaretoken", csrfInput.value);
         body.append("action", "probe_room_recording");
@@ -180,7 +188,10 @@
             credentials: "same-origin",
         })
             .then(function (resp) { return resp.json(); })
-            .then(renderPreview)
+            .then(function (data) {
+                if (gen !== probeGeneration) return;
+                renderPreview(data);
+            })
             .catch(function () {});
     }
 
@@ -189,13 +200,18 @@
             clearPreview();
             return;
         }
+        var gen = ++probeGeneration;
         var video = document.createElement("video");
         video.preload = "metadata";
         var objectUrl = URL.createObjectURL(file);
         video.onloadedmetadata = function () {
             var dur = video.duration;
             URL.revokeObjectURL(objectUrl);
-            if (!isFinite(dur) || dur <= 0) return;
+            if (gen !== probeGeneration) return;
+            if (!isFinite(dur) || dur <= 0) {
+                clearPreview();
+                return;
+            }
             var fnStart = parseFilenameStart(file.name);
             requestProbePreview({
                 duration_seconds: dur,
@@ -205,6 +221,8 @@
         };
         video.onerror = function () {
             URL.revokeObjectURL(objectUrl);
+            if (gen !== probeGeneration) return;
+            clearPreview();
         };
         video.src = objectUrl;
     }
@@ -247,11 +265,14 @@
     }
     if (fileInput) {
         fileInput.addEventListener("change", function () {
-            currentDuration = null;
+            clearPreview();
             probeLocalFile(fileInput.files[0]);
         });
     }
     if (urlInput) {
+        urlInput.addEventListener("input", function () {
+            clearPreview();
+        });
         urlInput.addEventListener("blur", function () {
             if (urlInput.value.trim()) requestProbePreview({ video_url: urlInput.value.trim() });
         });
@@ -262,12 +283,21 @@
         });
     }
 
+    function exitReplacementMode() {
+        if (replaceIdInput) replaceIdInput.value = "";
+        if (replaceBanner) replaceBanner.hidden = true;
+        if (startWasSetByReplace && startInput) {
+            startInput.value = preReplaceStart || "";
+        }
+        startWasSetByReplace = false;
+        preReplaceStart = null;
+    }
+
     document.querySelectorAll(".js-add-segment").forEach(function (btn) {
         btn.addEventListener("click", function () {
+            exitReplacementMode();
             if (roomSelect) roomSelect.value = btn.getAttribute("data-room") || "";
             if (dateInput) dateInput.value = btn.getAttribute("data-date") || "";
-            if (replaceIdInput) replaceIdInput.value = "";
-            if (replaceBanner) replaceBanner.hidden = true;
             filterAnchorOptions(btn.getAttribute("data-anchor-id") || "");
             form.scrollIntoView({ behavior: "smooth", block: "nearest" });
         });
@@ -275,11 +305,15 @@
 
     document.querySelectorAll(".js-replace-segment").forEach(function (btn) {
         btn.addEventListener("click", function () {
+            if (!startWasSetByReplace) {
+                preReplaceStart = startInput ? startInput.value : "";
+            }
             if (roomSelect) roomSelect.value = btn.getAttribute("data-room") || "";
             if (dateInput) dateInput.value = btn.getAttribute("data-date") || "";
             if (replaceIdInput) replaceIdInput.value = btn.getAttribute("data-recording-id") || "";
-            if (startInput && btn.getAttribute("data-start")) {
-                startInput.value = btn.getAttribute("data-start");
+            if (startInput) {
+                startInput.value = btn.getAttribute("data-start") || "";
+                startWasSetByReplace = true;
             }
             if (replaceBanner) replaceBanner.hidden = false;
             filterAnchorOptions("");
@@ -288,10 +322,7 @@
     });
 
     if (replaceCancelBtn) {
-        replaceCancelBtn.addEventListener("click", function () {
-            if (replaceIdInput) replaceIdInput.value = "";
-            if (replaceBanner) replaceBanner.hidden = true;
-        });
+        replaceCancelBtn.addEventListener("click", exitReplacementMode);
     }
 
     setSourceMode(activeMode);

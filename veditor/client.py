@@ -634,8 +634,11 @@ class VEditorClient:
         event_id: int | str,
         room: str | None = None,
         target_date: str | date | None = None,
-    ) -> list[dict[str, Any]]:
-        """Fetch attached room recording segments for an event from VEditor."""
+    ) -> list[dict[str, Any]] | None:
+        """Fetch attached room recording segments for an event from VEditor.
+
+        Returns None when the VEditor server does not expose the recordings endpoint.
+        """
         params: dict[str, str] = {}
         if room:
             params["room"] = str(room).strip()
@@ -646,7 +649,7 @@ class VEditorClient:
             res = self._request("GET", f"/events/{event_id}/recordings", params=params or None)
         except VEditorError as exc:
             if exc.status_code in (404, 405, 501):
-                return []
+                return None
             raise
 
         if isinstance(res, list):

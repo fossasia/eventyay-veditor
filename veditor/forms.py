@@ -188,6 +188,9 @@ class RoomRecordingAttachmentForm(forms.Form):
         label=_("Preserve speaker-approved cuts when replacing"),
         required=False,
         initial=True,
+        help_text=_(
+            "Sent to VEditor when replacing a segment; falls back to local segment tracking if the VEditor server does not yet support cut preservation."
+        ),
     )
 
     def __init__(self, *args: Any, event: Any = None, talk_slots: list[Any] | None = None, **kwargs: Any) -> None:

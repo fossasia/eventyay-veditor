@@ -5,8 +5,9 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import math
 import os
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 from typing import Any
 from urllib.parse import urlencode, urlparse
 from zoneinfo import ZoneInfo
@@ -110,6 +111,51 @@ def _save_room_recording_record(event: Any, record: dict[str, Any], replace_id: 
     if not replaced:
         updated.append(record)
     event.settings.set("veditor_room_recordings", json.dumps(updated))
+
+
+def _parse_positive_finite_float(val: Any) -> float | None:
+    """Parse a positive finite float, rejecting NaN, infinity, and non-positive values."""
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return num
+
+
+def _resolve_recording_start(
+    *,
+    explicit_start: Any = None,
+    creation_time: Any = None,
+    filename: str | None = None,
+    anchor_talk: str | None = None,
+    talk_slots: list[Any] | None = None,
+    event_tz: tzinfo | None = None,
+) -> datetime | None:
+    """Resolve recording start consistently for both preview and attachment.
+
+    Precedence: explicit start -> probed creation_time -> filename timestamp -> anchor talk start.
+    """
+    tz = event_tz or get_event_tz(None)
+    if explicit_start:
+        if resolved := parse_utc_datetime(explicit_start, default_tz=tz):
+            return resolved
+    if creation_time:
+        if resolved := parse_utc_datetime(creation_time, default_tz=tz):
+            return resolved
+    if filename:
+        if resolved := parse_filename_timestamp(filename, event_tz=tz):
+            return resolved
+    if anchor_talk and talk_slots:
+        anchor_str = str(anchor_talk).strip()
+        for slot in talk_slots:
+            sid = str(getattr(slot, "id", "") or getattr(getattr(slot, "submission", None), "code", "") or "")
+            if sid == anchor_str and getattr(slot, "start", None):
+                return parse_utc_datetime(slot.start, default_tz=tz)
+    return None
 
 
 class ConnectView(EventPermissionRequiredMixin, TemplateView):
@@ -297,15 +343,16 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
             try:
                 scoped_eid = client.get_scoped_event_id()
                 remote_recordings = client.get_room_recordings(scoped_eid)
-                if remote_recordings:
+                if remote_recordings is not None:
                     by_id = {str(r.get("recording_id") or r.get("id") or ""): r for r in recordings}
+                    merged: list[dict[str, Any]] = []
                     for remote in remote_recordings:
                         rid = str(remote.get("recording_id") or remote.get("id") or "")
                         if rid:
-                            by_id[rid] = {**by_id.get(rid, {}), **remote}
+                            merged.append({**by_id.get(rid, {}), **remote})
                         else:
-                            recordings.append(remote)
-                    recordings = [r for k, r in by_id.items() if k] + [r for r in recordings if not (r.get("recording_id") or r.get("id"))]
+                            merged.append(remote)
+                    recordings = merged
             except VEditorError:
                 pass
 
@@ -470,13 +517,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
             talk_slots = self.get_talk_slots()
             event_tz = get_event_tz(event)
 
-            duration_seconds: float | None = None
-            raw_dur = request.POST.get("duration_seconds")
-            if raw_dur:
-                try:
-                    duration_seconds = float(raw_dur)
-                except (ValueError, TypeError):
-                    duration_seconds = None
+            duration_seconds = _parse_positive_finite_float(request.POST.get("duration_seconds"))
 
             creation_time = parse_utc_datetime(request.POST.get("creation_time"), default_tz=event_tz)
             probe_supported = True
@@ -489,22 +530,19 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                 if probe_data is None:
                     probe_supported = False
                 else:
-                    if probe_data.get("duration_seconds"):
-                        duration_seconds = float(probe_data["duration_seconds"])
+                    if probed_dur := _parse_positive_finite_float(probe_data.get("duration_seconds")):
+                        duration_seconds = probed_dur
                     if probe_data.get("creation_time") and not creation_time:
                         creation_time = parse_utc_datetime(probe_data["creation_time"], default_tz=event_tz)
 
-            rec_start = parse_utc_datetime(rec_start_raw, default_tz=event_tz) if rec_start_raw else None
-            if not rec_start and creation_time:
-                rec_start = creation_time
-            if not rec_start and filename:
-                rec_start = parse_filename_timestamp(filename, event_tz=event_tz)
-            if not rec_start and anchor_id:
-                for slot in talk_slots:
-                    sid = str(getattr(slot, "id", "") or getattr(getattr(slot, "submission", None), "code", "") or "")
-                    if sid == anchor_id and getattr(slot, "start", None):
-                        rec_start = parse_utc_datetime(slot.start, default_tz=event_tz)
-                        break
+            rec_start = _resolve_recording_start(
+                explicit_start=rec_start_raw,
+                creation_time=creation_time,
+                filename=filename,
+                anchor_talk=anchor_id,
+                talk_slots=talk_slots,
+                event_tz=event_tz,
+            )
 
             preview = (
                 preview_recording_coverage(
@@ -524,6 +562,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                     "probe_supported": probe_supported,
                     "duration_seconds": duration_seconds,
                     "duration_label": format_duration_short(duration_seconds) if duration_seconds else None,
+                    "detected_creation_time": to_utc_isoformat(creation_time) if creation_time else None,
                     "resolved_start": to_utc_isoformat(rec_start) if rec_start else None,
                     "covered_talks": preview["covered"],
                     "partial_talks": preview["partial"],
@@ -537,18 +576,23 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                 room_name = room_form.cleaned_data["room"]
                 video_url = room_form.cleaned_data.get("video_url") or None
                 video_file = room_form.cleaned_data.get("video_file") or None
-                recording_start = room_form.cleaned_data.get("recording_start") or None
+                explicit_start = room_form.cleaned_data.get("recording_start") or None
                 target_date = room_form.cleaned_data.get("target_date") or None
                 anchor_talk = room_form.cleaned_data.get("anchor_talk") or None
                 replace_recording_id = (room_form.cleaned_data.get("replace_recording_id") or "").strip() or None
                 preserve_cuts = bool(room_form.cleaned_data.get("preserve_cuts"))
+                event_tz = get_event_tz(event)
 
-                if not recording_start and anchor_talk:
-                    for slot in talk_slots:
-                        sid = str(getattr(slot, "id", "") or getattr(getattr(slot, "submission", None), "code", "") or "")
-                        if sid == anchor_talk and getattr(slot, "start", None):
-                            recording_start = to_utc_isoformat(slot.start)
-                            break
+                recording_start = explicit_start
+                if not recording_start:
+                    resolved_start_dt = _resolve_recording_start(
+                        creation_time=request.POST.get("probed_creation_time"),
+                        filename=getattr(video_file, "name", None),
+                        anchor_talk=anchor_talk,
+                        talk_slots=talk_slots,
+                        event_tz=event_tz,
+                    )
+                    recording_start = to_utc_isoformat(resolved_start_dt) if resolved_start_dt else None
 
                 try:
                     client = VEditorClient(event=event)
@@ -598,18 +642,9 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                     attached_count = res.get("attached_count", 0) if isinstance(res, dict) else 0
                     talk_ids = res.get("talk_ids", []) if isinstance(res, dict) else []
 
-                    client_dur = None
-                    if request.POST.get("probed_duration_seconds"):
-                        try:
-                            client_dur = float(request.POST["probed_duration_seconds"])
-                        except (ValueError, TypeError):
-                            client_dur = None
-                    rec_dur = (res.get("recording_duration_seconds") if isinstance(res, dict) else None) or client_dur
-                    effective_start = recording_start
-                    if not effective_start and video_file and getattr(video_file, "name", None):
-                        parsed_fn = parse_filename_timestamp(video_file.name, event_tz=get_event_tz(event))
-                        if parsed_fn:
-                            effective_start = to_utc_isoformat(parsed_fn)
+                    client_dur = _parse_positive_finite_float(request.POST.get("probed_duration_seconds"))
+                    remote_dur = _parse_positive_finite_float(res.get("recording_duration_seconds") if isinstance(res, dict) else None)
+                    rec_dur = remote_dur or client_dur
                     fallback_id = f"local-{room_name}-{len(_load_saved_room_recordings(event)) + 1}"
                     _save_room_recording_record(
                         event,
@@ -617,7 +652,7 @@ class ConnectView(EventPermissionRequiredMixin, TemplateView):
                             "recording_id": (res.get("recording_id") if isinstance(res, dict) else None) or replace_recording_id or fallback_id,
                             "room": room_name,
                             "target_date": target_date,
-                            "recording_start": effective_start,
+                            "recording_start": recording_start,
                             "duration_seconds": rec_dur,
                             "matched_talk_ids": talk_ids,
                             "source_label": getattr(video_file, "name", None) or video_url or "",
